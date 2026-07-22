@@ -14,7 +14,7 @@ export project_name="cipo-3b"
 export experiment_name="exp_step"
 
 # Model path (modify this to your model location)
-export MODEL_PATH="/mnt/dolphinfs/hdd_pool/docker/user/hadoop-hmart-waimaiad/canyin/guoxingyu08/github.com/qwen/Qwen2.5-3B-Instruct"
+export MODEL_PATH="qwen/Qwen2.5-3B-Instruct"
 
 # Output directories
 export OUTPUT="./outputs/${project_name}/${experiment_name}"
