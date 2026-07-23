@@ -1,19 +1,3 @@
-"""
-debug_cipo_forward.py
-=====================
-从训练集取 1 条样本，跑完整的 CIPO CPMI 前向传播验证流程：
-  1. 加载 Qwen2.5-7B-Instruct tokenizer + 模型（单 GPU，bfloat16）
-  2. 对该样本构造完整的多轮对话（调用本地检索服务）
-  3. 手动执行 CPMI 计算逻辑，打印：
-     - 每轮的 evidence token 范围
-     - <think> span token 范围
-     - l_evd / l_prior / cpmi 值
-  4. 打印最终 info_gain_rewards
-
-运行方式（igpo 目录下）：
-    PYTHONPATH=. python3 debug_cipo_forward.py
-"""
-
 import os, sys, json, re, math, torch
 import pandas as pd
 import requests
@@ -25,7 +9,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
 # ── 路径配置 ──────────────────────────────────────────────────────────
-MODEL_PATH = "/mnt/dolphinfs/hdd_pool/docker/user/hadoop-hmart-waimaiad/canyin/guoxingyu08/github.com/qwen/Qwen2.5-7B-Instruct"
+MODEL_PATH = "qwen/Qwen2.5-7B-Instruct"
 TRAIN_FILE  = os.path.join(ROOT, "data/train.parquet")
 RETRIEVE_URL = "http://127.0.0.1:8000/retrieve"
 # ─────────────────────────────────────────────────────────────────────
