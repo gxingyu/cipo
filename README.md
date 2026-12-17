@@ -2,7 +2,7 @@
 
 CIPO measures how much a search result changes the probability of the agent’s next action. It scores the same sampled action twice, with the latest result visible and masked, then adjusts the advantage of the search that produced that result. At λ = 0.3 the correction is bounded by 30% of the original advantage magnitude.
 
-![CIPO scores the same next action under two evidence conditions and assigns bounded credit to the preceding search](images/method.png)
+[![CIPO scores the same next action under two evidence conditions and assigns bounded credit to the preceding search](images/cipo-method.png)](images/cipo-method.pdf)
 
 ## Released weights
 
