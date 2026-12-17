@@ -262,11 +262,23 @@ class vLLMRollout(BaseRollout):
 
         # users can customize different sampling_params at different run
         with self.update_sampling_params(**kwargs):
+            params = self.sampling_params
+            seeds = non_tensor_batch.pop("eval_request_seed", None)
+            if seeds is not None:
+                if not is_validate or not do_sample or len(seeds) != len(vllm_inputs):
+                    raise ValueError("Expected a seed for each sampled validation request")
+                # Construct fresh objects so vLLM selects its seeded sampling mode.
+                params = [
+                    SamplingParams(
+                        n=1, seed=int(seed), temperature=params.temperature,
+                        top_p=params.top_p, top_k=params.top_k, max_tokens=params.max_tokens,
+                        ignore_eos=params.ignore_eos, logprobs=0, detokenize=False,
+                    )
+                    for seed in seeds
+                ]
             outputs = self.inference_engine.generate(
-            prompts=vllm_inputs,  # because we have already convert it to prompt token id
-            sampling_params=self.sampling_params,
-            use_tqdm=False,
-                )
+                prompts=vllm_inputs, sampling_params=params, use_tqdm=False,
+            )
 
             # TODO(sgm): disable logprob when recompute_log_prob is enable
             # if n = 1: (bs, response_length) ; if n > 1: (bs * n, response_length)

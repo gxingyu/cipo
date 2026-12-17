@@ -46,6 +46,8 @@ class NaiveRewardManager:
             item = data[row]
             generated = responses[row][action_mask[row].bool()]
             text = self.tokenizer.decode(generated, skip_special_tokens=False)
+            if is_validation:
+                metrics['assistant_output'].append(text)
             outcome = score_outcome(text, item.non_tensor_batch['reward_model']['ground_truth'])
             for key, value in outcome.items():
                 metrics[key].append(value)
@@ -80,7 +82,8 @@ class NaiveRewardManager:
         if is_validation:
             return {'reward_tensor': rewards, 'f1_scores': metrics['f1'],
                     'noformatf1_scores': metrics['f1'], 'em_scores': metrics['em'],
-                    'format_scores': metrics['format_valid']}
+                    'format_scores': metrics['format_valid'],
+                    'assistant_output': metrics['assistant_output']}
         if return_dict:
             return {'reward_tensor': rewards, 'reward_extra_info': dict(metrics)}
         return rewards

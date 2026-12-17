@@ -48,9 +48,9 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python tools_server/search/retrieval_server
 
 Leave the server running. In the trainer terminal, check that `curl -fsS http://127.0.0.1:8000/health` returns `{"status":"ok"}`. Each tool call retrieves three passages. The agent may search up to five times and then give a final answer.
 
-## 3. Evaluate released weights
+## 3. Download released weights and reproduce the greedy scores
 
-Choose either model. Use a fresh output directory for each run. The same eight-GPU trainer handles evaluation, with training disabled and one greedy trajectory per question.
+Choose either model. For three-seed evaluation, download the weights and skip to [step 5](#5-evaluate-the-selected-checkpoint-with-three-inference-seeds). Use a fresh output directory for each run. The same eight-GPU trainer handles evaluation, with training disabled and one greedy trajectory per question.
 
 ```bash
 model=CIPO-Qwen2.5-3B-Instruct
@@ -72,19 +72,44 @@ base=Qwen2.5-3B-Instruct
 hf download "Qwen/$base" --local-dir "models/$base"
 run="outputs/cipo-$base"
 bash scripts/run_search.sh cipo "models/$base" "$run"
-checkpoint=$(python scripts/select_checkpoint.py "$run")
-bash scripts/run_search.sh test "models/$base" "outputs/retrained-$base" "$checkpoint"
-python -m scripts.score_test "outputs/retrained-$base/validation/${checkpoint##*_}.jsonl"
 ```
 
 Training evaluates the initial policy and saves checkpoints at steps 40, 80, 120, 160 and 200. The selection script chooses the highest development macro F1 among these five saved steps. It uses the earlier step on ties. Training logs, rollout samples, per-turn scores and sharded checkpoints stay in the run directory. No tracking account is needed.
 
 For the outcome-only Search-R1 comparison, run `bash scripts/run_search.sh search_r1 "models/$base" "outputs/search-r1-$base"`. To vary the CIPO correction, set `CIPO_LAMBDA` in the interval [0, 1) before launching a new training run. The default is 0.3.
 
+## 5. Evaluate the selected checkpoint with three inference seeds
+
+Keep the retrieval server running. In the training terminal, run the following commands once per method. Use the same `base` and training directory `run` as in step 4 and a fresh output directory for each evaluation.
+
+```bash
+source .venv/bin/activate
+base=Qwen2.5-3B-Instruct
+run="outputs/cipo-$base"
+checkpoint=$(python scripts/select_checkpoint.py "$run")
+test_run="outputs/three-seeds-${run##*/}"
+bash scripts/run_three_seeds.sh "models/$base" "$test_run" "${checkpoint:?Select a checkpoint first}"
+```
+
+For the outcome-only comparison, set `run="outputs/search-r1-$base"` before selecting its checkpoint.
+
+If using the exported weights downloaded in step 3, omit the checkpoint argument. Step 0 in these logs denotes the supplied model directory.
+
+```bash
+test_run="outputs/three-seeds-$model"
+bash scripts/run_three_seeds.sh "models/$model" "$test_run"
+```
+
+The launcher loads the selected weights once and keeps them fixed. Each inference seed (42, 43, 44) runs through all 3,197 questions in `data/test.parquet` in file order. Each pass samples one trajectory per question with temperature 0.7, top-p 1.0 and top-k disabled. Each generation request derives its random seed from the inference seed, benchmark, question ID and turn. The three passes produce 9,591 trajectories per method.
+
+Scoring uses the last complete `<answer>...</answer>` in the assistant output, excluding retrieved text. A missing answer scores zero. Each question receives the maximum normalized word-level F1 over its reference aliases. For each benchmark, compute mean F1 over its questions separately for each seed, then average the three means. `Avg.` is the unweighted mean of the seven **unrounded** benchmark scores.
+
+Use the **`F1,mean` row of `$test_run/scores.csv`** for the results table. Values are on a 0–1 scale and rounded to three decimal places only for display. The CSV also includes individual seeds and exact match. `scores.json` preserves full precision. To verify and regenerate both files from the saved predictions in `validation/seed-{42,43,44}/` without decoding again, run `python -m scripts.score_three_seeds "$test_run"`.
+
 ## Checks
 
 With both base tokenizers under `models/`, run the following regression tests without launching training or a retrieval server.
 
 ```bash
-python -m pytest -q tests/test_{cipo_ablation,cipo_alignment,cipo_mechanism,search_r1_baseline,tool_input_errors}.py
+python -m pytest -q tests/test_{cipo_ablation,cipo_alignment,cipo_mechanism,search_r1_baseline,tool_input_errors,three_seeds}.py
 ```
