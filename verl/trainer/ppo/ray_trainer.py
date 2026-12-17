@@ -677,7 +677,8 @@ class RayPPOTrainer:
         # Log to each configured logger
         self.validation_generations_logger.log(self.config.trainer.logger, samples, self.global_steps)
 
-    def _validate(self):
+    def _validate(self, eval_seed=None, eval_dir=None):
+        evaluation_rows = []
         reward_tensor_lst = []
         em_reward_tensor_lst = []
         llm_reward_tensor_lst = []
@@ -812,9 +813,15 @@ class RayPPOTrainer:
                     'eos_token_id': self.tokenizer.eos_token_id,
                     'pad_token_id': self.tokenizer.pad_token_id,
                     'recompute_log_prob': False,
-                    'do_sample': False,
+                    'do_sample': eval_seed is not None,
                     'validate': True,
                 }
+                if eval_seed is not None:
+                    keys = [(str(source), str(info['index'])) for source, info in zip(
+                        test_batch.non_tensor_batch['data_source'],
+                        test_batch.non_tensor_batch['extra_info'], strict=True)]
+                    evaluation_rows.extend(keys)
+                    test_gen_batch.meta_info.update(eval_seed=eval_seed, eval_keys=keys)
                 with _timer('step', timing_raw):
                     with _timer('gen', timing_raw):
                         # Reinitialize ground_truths for each batch to avoid data corruption from accumulation
@@ -848,6 +855,8 @@ class RayPPOTrainer:
                     # for certain reward function (e.g. sandbox), the generation can overlap with reward
                     try:
                         reward_dict = self.val_reward_fn(test_batch, info_gain_rewards=info_gain_rewards, is_validation=True)
+                        if eval_seed is not None:
+                            reward_extra_infos_dict['assistant_output'].extend(reward_dict['assistant_output'])
                         f1_scores_lst.extend(reward_dict["f1_scores"])
                         em_scores_lst.extend(reward_dict["em_scores"])
                         noformatf1_scores_lst.extend(reward_dict["noformatf1_scores"])
@@ -894,7 +903,13 @@ class RayPPOTrainer:
             np.mean(values) for key, values in data_source_reward.items() if key.endswith('_f1')]))
 
         # dump generations
-        val_data_dir = self.config.trainer.get("validation_data_dir", None)
+        val_data_dir = eval_dir or self.config.trainer.get("validation_data_dir", None)
+        if eval_seed is not None:
+            if len(set(evaluation_rows)) != len(evaluation_rows) or len(evaluation_rows) != len(sample_outputs):
+                raise ValueError("Duplicate questions or incomplete trajectories")
+            reward_extra_infos_dict['dataset'] = [source for source, _ in evaluation_rows]
+            reward_extra_infos_dict['question_id'] = [qid for _, qid in evaluation_rows]
+            reward_extra_infos_dict['eval_seed'] = [eval_seed] * len(evaluation_rows)
         if val_data_dir:
             self._dump_generations(
                 inputs=sample_inputs,
@@ -1127,6 +1142,28 @@ class RayPPOTrainer:
         return global_idx
 
         
+    def _evaluate_seeds(self, seeds):
+        """Run every seed against the already loaded weights, without optimizer steps."""
+        trainer = self.config.trainer
+        val = self.config.actor_rollout_ref.rollout.val_kwargs
+        if not trainer.get('val_only') or not self.config.do_search or self.val_reward_fn is None:
+            raise ValueError('Sampling seeds require evaluation-only search')
+        if not val.do_sample or val.n != 1 or val.temperature <= 0:
+            raise ValueError('Expected one stochastic rollout per question')
+        if not seeds or len(set(seeds)) != len(seeds):
+            raise ValueError('Provide distinct inference seeds')
+
+        run_id = uuid.uuid4().hex
+        for seed in seeds:
+            directory = os.path.join(trainer.validation_data_dir, f'seed-{seed}')
+            os.makedirs(directory, exist_ok=False)
+            print(f'Evaluating step {self.global_steps} with seed {seed}', flush=True)
+            metrics = self._validate(eval_seed=int(seed), eval_dir=directory)
+            metrics.update(run_id=run_id, eval_seed=int(seed), checkpoint_step=self.global_steps,
+                           temperature=val.temperature, top_p=val.top_p, top_k=val.top_k, n=val.n)
+            with open(os.path.join(directory, 'metrics.json'), 'w') as stream:
+                json.dump(metrics, stream, indent=2)
+
     def fit(self):
         """
         The training loop of PPO.
@@ -1165,6 +1202,10 @@ class RayPPOTrainer:
 
         # load checkpoint before doing anything
         self._load_checkpoint()
+        seeds = self.config.trainer.get('eval_sampling_seeds')
+        if seeds is not None:
+            self._evaluate_seeds(seeds)
+            return
 
         # perform validation before training
         # currently, we only support validation using the reward_function.

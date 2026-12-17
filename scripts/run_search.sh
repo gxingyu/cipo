@@ -40,7 +40,7 @@ case "$mode" in
     ;;
   search_r1) args+=(algorithm.reward_mode=search_r1) ;;
   test)
-    # Greedy generation uses only the actor and the common outcome scorer.
+    # Evaluation uses the shared outcome scorer. Greedy decoding is the default.
     args+=(algorithm.reward_mode=search_r1 +trainer.val_only=true
            "data.val_files=$EVIDENCE_ROOT/data/test.parquet")
     if [[ $# -gt 0 && "$1" != -* && "$1" != *=* ]]; then

@@ -11,13 +11,17 @@ import pyarrow.parquet as pq
 from verl.utils.reward_score.search_outcome import score_outcome
 
 
-def score_file(predictions):
+def load_test():
     test = Path(__file__).resolve().parents[1] / 'data/test.parquet'
     if sha256(test.read_bytes()).hexdigest() != '30c21c7da1872af08d7db1aacb5f45a57d0a7f038dd7f7baed51231bf6c5e10e':
         raise ValueError('Expected the original data/test.parquet')
+    return pq.read_table(test).to_pylist()
+
+
+def score_file(predictions):
     groups = defaultdict(list)
     with predictions.open(encoding='utf-8') as stream:
-        for i, (row, line) in enumerate(zip(pq.read_table(test).to_pylist(), stream, strict=True)):
+        for i, (row, line) in enumerate(zip(load_test(), stream, strict=True)):
             record = json.loads(line)
             gold = row['reward_model']['ground_truth']
             if gold != record['ground_truth'] or row['prompt'][0]['content'].strip() not in record['input']:

@@ -7,6 +7,7 @@
 # Project URL: https://github.com/PeterGriffinJin/Search-R1
 # =============================================================================
 
+import hashlib
 import torch
 import copy
 import re
@@ -39,6 +40,13 @@ import traceback
 import torch.nn.functional as F
 from tools_server.util import MessageClient
 from tools_server.initialize_prompts import SYSTEM_PROMPT
+
+
+def request_seed(seed, dataset, question_id, turn):
+    """Assign each question/turn an RNG stream independent of its batch position."""
+    key = json.dumps([seed, dataset, question_id, turn], separators=(',', ':')).encode()
+    digest = hashlib.blake2b(key, digest_size=8, person=b'qa-eval-seed').digest()
+    return int.from_bytes(digest, 'big') & ((1 << 63) - 1)
 
 
 @dataclass
@@ -176,7 +184,12 @@ class LLMGenerationManager:
             # Use first sequence as padding template
             pad_sequence = v[0:1].repeat(padding_size, *[1] * (len(v.shape) - 1))
             padded_batch[k] = torch.cat([v, pad_sequence], dim=0)
-        padded_active_batch = DataProto.from_dict(padded_batch, meta_info=dict(active_batch.meta_info))
+        padded_non_tensors = {
+            key: np.concatenate([values, np.repeat(values[:1], padding_size, axis=0)])
+            for key, values in active_batch.non_tensor_batch.items()
+        }
+        padded_active_batch = DataProto.from_dict(
+            padded_batch, non_tensors=padded_non_tensors, meta_info=dict(active_batch.meta_info))
 
         # Generate with padded batch
         padded_output = self.actor_rollout_wg.generate_sequences(padded_active_batch)
@@ -294,6 +307,13 @@ class LLMGenerationManager:
         # Preserve the original meta_info (e.g. do_sample=False for validation) so that
         # every turn's generation call inherits the correct sampling configuration.
         gen_batch_meta_info = dict(gen_batch.meta_info) if gen_batch.meta_info else {}
+        eval_seed = gen_batch_meta_info.pop('eval_seed', None)
+        eval_keys = gen_batch_meta_info.pop('eval_keys', None)
+        if eval_seed is not None:
+            if not self.is_validation or self.config.n != 1 or not gen_batch_meta_info.get('do_sample'):
+                raise ValueError('Seeded evaluation requires one sampled trajectory per question')
+            if eval_keys is None or len(eval_keys) != len(gen_batch):
+                raise ValueError('Missing evaluation question keys')
         gen_batch_meta_info.setdefault('eos_token_id', self.tokenizer.eos_token_id)
         gen_batch_meta_info.setdefault('pad_token_id', self.tokenizer.pad_token_id)
         reward_mode = self.config.reward_mode
@@ -493,12 +513,18 @@ class LLMGenerationManager:
             rollings_active['position_ids'] = self.tensor_fn.create_position_ids(attention_mask)
 
             print(f"node {node_rank}, turn {step} rollings_active is {len(rollings_active['input_ids'])} datas")
+            requests = {}
+            if eval_seed is not None:
+                requests['eval_request_seed'] = [
+                    request_seed(eval_seed, *eval_keys[i], step) for i in activate_list
+                ]
             rollings_active = DataProto.from_dict(
                 tensors={
                     'input_ids': rollings_active['input_ids'],
                     'attention_mask': rollings_active['attention_mask'],
                     'position_ids': rollings_active['position_ids'],
                 },
+                non_tensors=requests,
                 meta_info=gen_batch_meta_info,
             )
             
