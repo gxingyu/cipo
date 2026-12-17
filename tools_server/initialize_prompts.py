@@ -62,7 +62,7 @@ def load_system_prompt(config_path: Optional[str] = None) -> str:
     """
     Load and initialize system prompt from config.
     """
-    today = strftime("%Y-%m-%d", gmtime())
+    today = os.environ.get('CIPO_PROMPT_DATE', strftime("%Y-%m-%d", gmtime()))
     
     if config_path is None:
         config_path = os.path.join(os.path.dirname(__file__), 'config.yaml')

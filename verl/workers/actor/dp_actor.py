@@ -21,11 +21,13 @@ import itertools
 import logging
 import os
 from typing import Tuple
+from unittest.mock import patch
 
 import torch
 from flash_attn.bert_padding import index_first_axis, pad_input, rearrange, unpad_input
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.utils.checkpoint import checkpoint
 
 import verl.utils.torch_functional as verl_F
 from verl import DataProto
@@ -139,6 +141,11 @@ class DataParallelPPOActor(BasePPOActor):
                     entropy = full_entropy.squeeze(-1)[:, -response_length - 1 : -1]  # (bsz, response_length)
                 log_probs = full_log_probs.squeeze(-1)[:, -response_length - 1 : -1]  # (bsz, response_length)
 
+            elif getattr(getattr(self.actor_module, "config", None), "model_type", None) == "qwen3_5":
+                entropy, log_probs = self._forward_qwen35_token_stats(
+                    input_ids, attention_mask, position_ids, multi_modal_inputs,
+                    micro_batch["responses"], temperature, calculate_entropy,
+                )
             else:  # not using rmpad and no ulysses sp
                 output = self.actor_module(
                     input_ids=input_ids,
@@ -155,6 +162,48 @@ class DataParallelPPOActor(BasePPOActor):
                     entropy = verl_F.entropy_from_logits(logits)  # (bsz, response_length)
 
             return entropy, log_probs
+
+    def _forward_qwen35_token_stats(
+        self, input_ids, attention_mask, position_ids, multi_modal_inputs,
+        responses, temperature, calculate_entropy,
+    ):
+        lm_head = self.actor_module.lm_head
+        project = lm_head.forward
+
+        def score_chunk(hidden_states, labels):
+            logits = project(hidden_states).div_(temperature)
+            log_probs = logprobs_from_logits(logits, labels, inplace_backward=not calculate_entropy)
+            if not calculate_entropy:
+                return log_probs.unsqueeze(-1)
+            return torch.stack((log_probs, verl_F.entropy_from_logits(logits)), dim=-1)
+
+        def project_token_stats(hidden_states):
+            # Keep the head inside the FSDP forward. Save hidden states for
+            # backward and recompute the vocabulary-sized tensors one chunk at a time.
+            chunks = []
+            for hidden, labels in zip(hidden_states.flatten(0, 1).split(256), responses.flatten().split(256)):
+                if torch.is_grad_enabled():
+                    stats = checkpoint(score_chunk, hidden, labels, use_reentrant=False, preserve_rng_state=False)
+                else:
+                    stats = score_chunk(hidden, labels)
+                chunks.append(stats)
+            return torch.cat(chunks).reshape(*responses.shape, -1)
+
+        response_queries = torch.arange(
+            input_ids.size(-1) - responses.size(-1) - 1,
+            input_ids.size(-1) - 1,
+            device=input_ids.device,
+        )
+        with patch.object(lm_head, "forward", project_token_stats):
+            token_stats = self.actor_module(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                logits_to_keep=response_queries,
+                **multi_modal_inputs,
+                use_cache=False,
+            ).logits
+        return (token_stats[..., 1] if calculate_entropy else None), token_stats[..., 0]
 
     def _optimizer_step(self):
         assert self.config.grad_clip is not None
@@ -235,6 +284,58 @@ class DataParallelPPOActor(BasePPOActor):
             log_probs = log_probs[revert_indices]
 
         return log_probs, entropys
+
+    @torch.no_grad()
+    def compute_ealr(self, data: DataProto):
+        """Score identical sampled actions with exact visible/masked attention.
+
+        This path does not use the training remove-padding forward. Only actual
+        batch padding is trimmed; evidence tokens and original positions remain.
+        Logits are materialized only for the existing response token budget.
+        """
+        from verl.utils.cipo_attention import evidence_scoring
+        if self.use_ulysses_sp:
+            raise ValueError('Validated CIPO scorer requires the baseline SP=1')
+        training = self.actor_module.training
+        self.actor_module.eval()
+        results = {key: [] for key in ['ealr', 'visible_logprob', 'masked_logprob']}
+        try:
+            for micro in data.batch.split(data.meta_info['micro_batch_size']):
+                response_length = micro['responses'].shape[1]
+                prompt_length = micro['input_ids'].shape[1] - response_length
+                active_response = micro['ealr_score_mask'].any(0).nonzero(as_tuple=True)[0]
+                if not len(active_response):
+                    raise ValueError('CIPO scoring RPC received an empty target')
+                # Prefix through the last scored token suffices by causality;
+                # preserve all preceding evidence/history and their positions.
+                response_end = int(active_response[-1]) + 1
+                left = int(micro['attention_mask'].any(0).nonzero(as_tuple=True)[0][0])
+                end = prompt_length + response_end
+                ids = micro['input_ids'][:, left:end]
+                positions = micro['position_ids'][:, left:end]
+                padding = micro['attention_mask'][:, left:end]
+                queries = micro['action_query_mask'][:, left:end].bool()
+                evidence = micro['evidence_token_mask'][:, left:end].bool()
+                score_mask = micro['ealr_score_mask'][:, :response_end].bool()
+                scores = []
+                for visible in [True, False]:
+                    with evidence_scoring(self.actor_module, padding, queries, None if visible else evidence) as mask:
+                        with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+                            logits = self.actor_module(
+                                input_ids=ids, attention_mask=mask, position_ids=positions,
+                                use_cache=False, logits_to_keep=response_end + 1,
+                            ).logits[:, :-1]
+                            logits.div_(data.meta_info['temperature'])
+                            logp = logprobs_from_logits(logits, micro['responses'][:, :response_end])
+                        scores.append((logp.float() * score_mask).sum(-1) / score_mask.sum(-1))
+                    del logits, logp
+                visible, masked = scores
+                results['visible_logprob'].append(visible)
+                results['masked_logprob'].append(masked)
+                results['ealr'].append(visible - masked)
+        finally:
+            self.actor_module.train(training)
+        return {key: torch.cat(values) for key, values in results.items()}
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def update_policy(self, data: DataProto, tokenizer):
@@ -364,42 +465,5 @@ class DataParallelPPOActor(BasePPOActor):
         self.actor_optimizer.zero_grad()
         return metrics
     def process_response_mask(self, responses, response_mask, tokenizer):
-        # Assumption: responses always immediately follow assistant\n
-        assistant_start = "<|im_start|>assistant\n"
-        assistant_start_tokens = tokenizer.encode(assistant_start, add_special_tokens=False)
-        assistant_end = "<|im_end|>"
-        assistant_end_tokens = tokenizer.encode(assistant_end, add_special_tokens=False)
-        new_response_mask = response_mask.clone().fill_(0)
-        start_tokens_len = len(assistant_start_tokens)
-        for i, response in enumerate(responses):
-            response_tokens = assistant_start_tokens + response.tolist()
-            idx = 0
-            while idx < len(response_tokens):
-                start_pos = -1
-                for j in range(idx, len(response_tokens) - len(assistant_start_tokens) + 1):
-                    if response_tokens[j: j + len(assistant_start_tokens)] == assistant_start_tokens:
-                        start_pos = j + len(assistant_start_tokens)
-                        break
-                if start_pos == -1:
-                    break
-
-                end_pos = -1
-                for k in range(start_pos, len(response_tokens) - len(assistant_end_tokens) + 1):
-                    if response_tokens[k: k + len(assistant_end_tokens)] == assistant_end_tokens:
-                        end_pos = k + len(assistant_end_tokens)
-                        break
-
-                if end_pos == -1:
-                    # If response ends with pad_token, also need to mask pad_token
-                    end_pos = len(response_tokens)
-                    while end_pos > start_pos and response_tokens[end_pos - 1] == tokenizer.pad_token_id:
-                        end_pos -= 1
-                    new_response_mask[i, start_pos-start_tokens_len:end_pos-start_tokens_len] = 1
-                    break  # Invalid range, exit directly
-                # Mark model generated part as valid
-                new_response_mask[i, start_pos-start_tokens_len:end_pos-start_tokens_len] = 1
-
-                # Update index, continue searching for next range
-                idx = end_pos + len(assistant_end_tokens)
-
-        return response_mask * new_response_mask
+        from verl.utils.reward_score.search_outcome import assistant_response_mask
+        return assistant_response_mask(responses, response_mask, tokenizer)

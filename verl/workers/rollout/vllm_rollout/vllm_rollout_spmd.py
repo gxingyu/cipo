@@ -38,7 +38,10 @@ from omegaconf import DictConfig
 from tensordict import TensorDict
 from vllm import LLM, SamplingParams
 from vllm.distributed import parallel_state as vllm_ps
-from vllm.worker.worker_base import WorkerWrapperBase
+try:
+    from vllm.worker.worker_base import WorkerWrapperBase
+except ImportError:  # vLLM V1 (Qwen3.5-capable runtimes)
+    from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 from verl import DataProto
 from verl.third_party.vllm import vllm_version
@@ -107,7 +110,8 @@ class vLLMRollout(BaseRollout):
             else:
                 vllm_ps.initialize_model_parallel(tensor_model_parallel_size=tensor_parallel_size)
 
-        assert model_hf_config.max_position_embeddings >= config.prompt_length + config.response_length, "model context length should be greater than total sequence length"
+        text_config = getattr(model_hf_config, 'text_config', model_hf_config)
+        assert text_config.max_position_embeddings >= config.prompt_length + config.response_length, "model context length should be greater than total sequence length"
 
         max_model_len = int(config.max_model_len or config.prompt_length + config.response_length)
 
@@ -123,6 +127,8 @@ class vLLMRollout(BaseRollout):
         limit_mm_per_prompt = {}
         if config.get("limit_images", None):  # support for multi-image data
             limit_mm_per_prompt = {"image": config.get("limit_images")}
+        if model_hf_config.model_type == 'qwen3_5':
+            limit_mm_per_prompt = {'image': 0, 'video': 0}
 
         self.inference_engine = LLM(
             model=model_path,
@@ -161,7 +167,9 @@ class vLLMRollout(BaseRollout):
 
         # supporting adding any sampling params from the config file
         for k in config.keys():
-            if hasattr(SamplingParams(), str(k)):
+            # Engine seed controls reproducibility. A shared per-request seed
+            # would make repeated prompts identical and collapse GRPO groups.
+            if k != 'seed' and hasattr(SamplingParams(), str(k)):
                 kwargs[k] = config.get(k)
 
         print(f"kwargs: {kwargs}")
@@ -233,6 +241,7 @@ class vLLMRollout(BaseRollout):
 
         do_sample = prompts.meta_info.get("do_sample", True)
         is_validate = prompts.meta_info.get("validate", False)
+        native_actions = prompts.meta_info.get('native_search_actions', False)
         if not do_sample:
             kwargs = {
                 "best_of": 1,
@@ -266,6 +275,8 @@ class vLLMRollout(BaseRollout):
             for output in outputs:
                 for sample_id in range(len(output.outputs)):
                     response.append(output.outputs[sample_id].token_ids)
+            if native_actions:
+                sampled_lengths = torch.tensor([len(ids) for ids in response], device=idx.device)
             response = pad_2d_list_to_length(response, self.pad_token_id, max_length=self.config.response_length).to(idx.device)
 
             if self.sampling_params.n > 1 and do_sample:
@@ -307,6 +318,8 @@ class vLLMRollout(BaseRollout):
             },
             batch_size=batch_size,
         )
+        if native_actions:
+            batch['sampled_response_lengths'] = sampled_lengths
 
         # free vllm cache engine
         if (

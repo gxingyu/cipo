@@ -70,3 +70,16 @@ debug.json
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local runtime credentials and experiment outputs
+.runtime/
+outputs/
+wandb/
+wandb_logs/
+/progress.md
+/AGENTS.md
+/overleaf-paper/
+/tensorboard_log/
+/models/
+/retrieval_assets/
+/.venv-*/

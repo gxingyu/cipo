@@ -1,101 +1,90 @@
 # Contextual Information Policy Optimization for Search Agents
 
-## Abstract
-Search agents extend large language models beyond static parametric memory by enabling them to acquire and use external evidence during multi-step reasoning. For knowledge-intensive tasks involving complex or evolving information, their reliability depends not only on retrieving relevant evidence but also on using it to guide subsequent reasoning. However, existing methods primarily reward final-answer correctness or intermediate progress, without directly assessing whether post-retrieval actions are grounded in the retrieved evidence. This misalignment encourages prior-driven reasoning: agents form conclusions based on internal knowledge and use retrieval mainly to confirm them, resulting in confirmation bias and inefficient evidence use.
-To address this issue, we propose Contextual Information Policy Optimization (CIPO), an evidence-oriented reinforcement learning framework that explicitly aligns policy optimization with external evidence use. CIPO assigns dense, turn-level credit to reasoning actions influenced by retrieved information, while combining this evidence-use signal with a global outcome reward to preserve answer correctness. With this manner, CIPO discourages evidence-detached guesses and promotes reasoning trajectories in which retrieved facts can guide or revise subsequent reasoning. Importantly, CIPO requires neither human process annotations nor an additional reward model or extra trajectory rollouts. Extensive experiments on seven in-domain and out-of-domain benchmarks show that CIPO reduces the prevalence of prior-driven reasoning and achieves state-of-the-art performance on most tasks.
+CIPO measures how much a search result changes the probability of the agent’s next action. It scores the same sampled action twice, with the latest result visible and masked, then adjusts the advantage of the search that produced that result. At λ = 0.3 the correction is bounded by 30% of the original advantage magnitude.
 
-## Method Overview
-We propose CIPO, an evidence-oriented reinforcement learning framework for search agents. CIPO compares post-retrieval actions under evidence-visible and evidence-masked conditions to derive EALR rewards, combines them with outcome supervision to compute turn-level advantages and optimizes the policy using this combined learning signal.
+![CIPO scores the same next action under two evidence conditions and assigns bounded credit to the preceding search](images/method.png)
 
-![image-20260204220201360](images/method.png)
+## Released weights
 
-## Quick Start
+| Hugging Face checkpoint | Training step | Macro F1 | Macro EM |
+|---|---:|---:|---:|
+| [CIPO-Qwen2.5-3B-Instruct](https://huggingface.co/guosss/CIPO-Qwen2.5-3B-Instruct) | 160 | 41.15% | 33.10% |
+| [CIPO-Qwen3.5-4B](https://huggingface.co/guosss/CIPO-Qwen3.5-4B) | 200 | 55.52% | 45.97% |
 
-### 0. Data Preparation
+These reference scores come from greedy evaluation of the original training checkpoints on all 3,197 rows of `data/test.parquet`, in file order. Each of the seven benchmarks contributes equally to each macro score. The development and test splits overlap, including all 125 Bamboogle questions. The released weights are BF16 exports. See each model repository for its license.
 
-- `data/train.parquet` - Training data
-- `data/dev.parquet` - Validation data
-- `data/test.parquet` - Test data
+## 1. Set up the trainer
 
-### 1. Installation
+Run commands from the repository root on Linux. The reference setup used one node with eight 80 GB GPUs, Python 3.12, PyTorch 2.10 with CUDA 12.8, and vLLM 0.17. Install Git and the matching CUDA toolkit for building extensions. The launcher imports the bundled [verl](https://github.com/verl-project/verl) code directly.
 
 ```bash
-conda create -n cipo python=3.10
-conda activate cipo
-
-pip install -r requirements.txt
-
-pip install -e .
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -U pip
+python -m pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
+  --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements-search-comparison.txt
+python -m pip install --no-build-isolation flash-attn==2.8.3 causal-conv1d==1.6.1
+python -m pip install --no-deps 'huggingface-hub==1.8.0' 'tokenizers==0.22.2' \
+  'transformers @ git+https://github.com/huggingface/transformers.git@f048e845684894fe60440bb8506f26ffaf7b69ac'
 ```
 
-### 2. Retrieval Service
+The final command deliberately overrides the Transformers version constraint declared by vLLM 0.17 to match the Qwen3.5 training environment. Keep it last. The legacy root scripts and `requirements.txt` use a different training recipe.
 
-If you would like to call a local retriever as the search engine, you can install the environment as follows. (We recommend using a seperate environment.)
+## 2. Start local retrieval
+
+In a second terminal, use a separate Python 3.10 environment. The download script fetches [Search-R1](https://github.com/PeterGriffinJin/Search-R1) Wikipedia passages, the E5 FlatIP index and the E5-base-v2 encoder. Allow space for both index parts and the merged index (about 129 GB together), the corpus and its dataset cache. The server loads the 64.6 GB index into host RAM before sharding it across the visible GPUs in FP16.
 
 ```bash
-conda create -n retriever python=3.10
-conda activate retriever
-
-# we recommend installing torch with conda for faiss-gpu
-conda install pytorch==2.4.0 torchvision==0.19.0 torchaudio==2.4.0 pytorch-cuda=12.1 -c pytorch -c nvidia
-pip install transformers datasets pyserini
-
-## install the gpu version faiss to guarantee efficient RL rollout
-conda install -c pytorch -c nvidia faiss-gpu=1.8.0
-
-## API function
-pip install uvicorn fastapi
+python3.10 -m venv .venv-retrieval
+source .venv-retrieval/bin/activate
+python -m pip install torch==2.4.0 --index-url https://download.pytorch.org/whl/cu121
+python -m pip install -r tools_server/requirements-retrieval.txt
+python tools_server/prepare_retrieval.py
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python tools_server/search/retrieval_server.py \
+  --index_path retrieval_assets/e5_Flat.index --corpus_path retrieval_assets/wiki-18.jsonl \
+  --retriever_model retrieval_assets/e5-base-v2 --shard_flat --batch_size 32
 ```
 
- Launch a local retrieval server:
+Leave the server running. In the trainer terminal, check that `curl -fsS http://127.0.0.1:8000/health` returns `{"status":"ok"}`. Each tool call retrieves three passages. The agent may search up to five times and then give a final answer.
+
+## 3. Evaluate released weights
+
+Choose either model. Use a fresh output directory for each run. The same eight-GPU trainer handles evaluation, with training disabled and one greedy trajectory per question.
 
 ```bash
-conda activate retriever
-bash tool_server/retrieval_launch.sh
+model=CIPO-Qwen2.5-3B-Instruct
+# Alternatively, set model=CIPO-Qwen3.5-4B
+hf download "guosss/$model" --local-dir "models/$model"
+bash scripts/run_search.sh test "models/$model" "outputs/test-$model"
+python -m scripts.score_test "outputs/test-$model/validation/0.jsonl"
 ```
 
-### 3. Training
+Step 0 denotes weights loaded directly from Hugging Face. The trainer writes predictions and `metric_step_0.json` under `validation/`. The scoring command checks the original test file, row count, question order and references. It scores the last complete `<answer>` span against all answer aliases, then reports per-benchmark and macro token F1 and exact match. GPU kernels and retrieval ties may affect individual generations.
 
-> **Supported Models**: We currently support Qwen series models (e.g., Qwen2.5-7B-Instruct and Qwen2.5-3B-Instruct).
+## 4. Train from a base model
 
-Edit `train_cipo.sh` to configure training parameters, then run:
+The repository includes 80,000 training questions and 875 development questions. Run one job at a time. The default recipe uses seed 42, 64 questions × 8 trajectories per step, a learning rate of 1e-6, and 200 training iterations. A non-finite gradient can cause an optimizer update to be skipped. The [shared configuration](verl/trainer/config/search_comparison.yaml) and [launcher](scripts/run_search.sh) specify the full settings.
 
 ```bash
-bash train_cipo.sh
+base=Qwen2.5-3B-Instruct
+# Alternatively, set base=Qwen3.5-4B
+hf download "Qwen/$base" --local-dir "models/$base"
+run="outputs/cipo-$base"
+bash scripts/run_search.sh cipo "models/$base" "$run"
+checkpoint=$(python scripts/select_checkpoint.py "$run")
+bash scripts/run_search.sh test "models/$base" "outputs/retrained-$base" "$checkpoint"
+python -m scripts.score_test "outputs/retrained-$base/validation/${checkpoint##*_}.jsonl"
 ```
 
-Key Parameters:
+Training evaluates the initial policy and saves checkpoints at steps 40, 80, 120, 160 and 200. The selection script chooses the highest development macro F1 among these five saved steps. It uses the earlier step on ties. Training logs, rollout samples, per-turn scores and sharded checkpoints stay in the run directory. No tracking account is needed.
 
-| Parameter | Description |
-|-----------|-------------|
-| `MODEL_PATH` | Path to your model or Hugging Face model name (e.g., `Qwen/Qwen2.5-7B-Instruct`) |
-| `OUTPUT` | Directory for saving checkpoints |
-| `EVAL_LOG_PATH` | Directory for saving validation results |
-| `data.train_files` | Path to training data (parquet format) |
-| `data.val_files` | Path to validation data (parquet format) |
-| `algorithm.gamma` | Discount factor for reward computation |
-| `+algorithm.curriculum_f1_init/final` | Initial and final weight for outcome reward in curriculum learning |
-| `trainer.save_freq` | Save checkpoint every N training steps |
-| `trainer.test_freq` | Run validation every N training steps |
-| `agent_grpo.n` | Number of rollouts per sample (GRPO group size) |
-| `max_turns` | Maximum number of search turns allowed per episode |
+For the outcome-only Search-R1 comparison, run `bash scripts/run_search.sh search_r1 "models/$base" "outputs/search-r1-$base"`. To vary the CIPO correction, set `CIPO_LAMBDA` in the interval [0, 1) before launching a new training run. The default is 0.3.
 
-### 4. Evaluation
+## Checks
 
-Edit `evaluate.sh` to configure evaluation parameters, then run:
+With both base tokenizers under `models/`, run the following regression tests without launching training or a retrieval server.
 
 ```bash
-bash evaluate.sh
+python -m pytest -q tests/test_{cipo_ablation,cipo_alignment,cipo_mechanism,search_r1_baseline,tool_input_errors}.py
 ```
-
-Key Parameters:
-
-
-| Parameter | Description |
-|-----------|-------------|
-| `MODEL_PATH` | Path to your trained checkpoint |
-| `TEST_FILES` | Path to test data (parquet format) |
-| `OUTPUT_DIR` | Directory for saving evaluation results |
-| `EVAL_LOG_PATH` | Directory for saving evaluation logs |
-| `MAX_TURNS` | Maximum number of search turns allowed per episode |
-

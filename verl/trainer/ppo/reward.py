@@ -91,6 +91,9 @@ def load_reward_manager(config, tokenizer, num_examine, **reward_kwargs):
     )
 
 def load_train_reward_manager(config, tokenizer, num_examine, **reward_kwargs):
+    if config.reward_model.get('outcome_reward'):
+        reward_kwargs.update(reward_mode=config.algorithm.get('reward_mode', 'igpo'),
+                             outcome_reward=config.reward_model.outcome_reward)
     reward_manager_name = config.reward_model.get("train_reward_manager", "naive")
     if reward_manager_name == 'naive_batch':
         from verl.workers.reward_manager import NaiveBatchRewardManager
@@ -126,6 +129,9 @@ def load_train_reward_manager(config, tokenizer, num_examine, **reward_kwargs):
     )
 
 def load_valid_reward_manager(config, tokenizer, num_examine, **reward_kwargs):
+    if config.reward_model.get('outcome_reward'):
+        reward_kwargs.update(reward_mode=config.algorithm.get('reward_mode', 'igpo'),
+                             outcome_reward=config.reward_model.outcome_reward)
     reward_manager_name = config.reward_model.get("valid_reward_manager", "naive")
     if reward_manager_name == 'naive_batch':
         from verl.workers.reward_manager import NaiveBatchRewardManager
@@ -170,6 +176,10 @@ def compute_reward(data: DataProto, reward_fn, val_type, info_gain_rewards=None)
     Returns:
         Tuple of reward tensor and extra info dictionary.
     """
+    if getattr(reward_fn, 'outcome_reward', None):
+        # Comparison experiments must fail on reward errors, never silently change semantics.
+        result = reward_fn(data, return_dict=True, val_type=val_type, info_gain_rewards=info_gain_rewards)
+        return result['reward_tensor'], result['reward_extra_info']
     try:
         reward_result = reward_fn(data, return_dict=True, val_type=val_type, info_gain_rewards=info_gain_rewards)
         reward_tensor = reward_result["reward_tensor"]

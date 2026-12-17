@@ -13,6 +13,7 @@
 # limitations under the License.
 import os
 from importlib.metadata import PackageNotFoundError, version
+from packaging.version import Version
 
 
 def get_version(pkg):
@@ -38,7 +39,7 @@ else:
     package_version = get_version(package_name)
 ###
 
-if package_version <= "0.6.3":
+if Version(package_version) <= Version("0.6.3"):
     vllm_mode = "customized"
     from .fire_vllm_rollout import FIREvLLMRollout  # noqa: F401
     from .vllm_rollout import vLLMRollout  # noqa: F401

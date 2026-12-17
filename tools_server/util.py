@@ -72,6 +72,8 @@ class MessageClient:
         try:
             return self._handler.handle_all(task_list)
         except Exception as e:
+            if self._handler.config.get('strict_tool_errors', False):
+                raise
             print(f"[MessageClient] Error: {e}")
             traceback.print_exc()
             for task in task_list:

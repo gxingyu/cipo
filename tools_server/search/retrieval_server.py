@@ -1,6 +1,7 @@
 """Local FAISS retrieval service used by the IGPO web_search tool."""
 
 import argparse
+import asyncio
 import importlib
 import os
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ class RetrievalConfig:
     device: str = "cuda"
     faiss_threads: int = 16
     hnsw_ef_search: int = 64
+    shard_flat: bool = False
 
 
 def _validate_file(path: str, description: str) -> None:
@@ -155,6 +157,32 @@ class DenseRetriever:
 
         print(f"Loading corpus from {config.corpus_path}...")
         self.corpus = load_corpus(config.corpus_path)
+        if len(self.corpus) != self.index.ntotal:
+            raise ValueError("Corpus and index have different row counts")
+        if config.shard_flat:
+            if not isinstance(self.index, faiss.IndexFlat) or self.index.metric_type != faiss.METRIC_INNER_PRODUCT:
+                raise ValueError("--shard_flat requires a Flat inner-product index")
+            count = faiss.get_num_gpus()
+            if not count:
+                raise RuntimeError("No GPUs available for sharding")
+            # Consecutive shards preserve the original corpus row numbers.
+            index = faiss.IndexShards(self.index.d, True, True)
+            vectors = faiss.rev_swig_ptr(self.index.get_xb(), self.index.ntotal * self.index.d)
+            vectors = vectors.reshape(self.index.ntotal, self.index.d)
+            self.resources, self.shards = [], []
+            for device in range(count):
+                resources = faiss.StandardGpuResources()
+                resources.setTempMemory(256 * 1024 * 1024)
+                options = faiss.GpuIndexFlatConfig()
+                options.device, options.useFloat16 = device, True
+                shard = faiss.GpuIndexFlatIP(resources, self.index.d, options)
+                start, stop = (len(vectors) * i // count for i in (device, device + 1))
+                shard.add(vectors[start:stop])
+                index.add_shard(shard)
+                self.resources.append(resources)
+                self.shards.append(shard)
+            del vectors
+            self.index = index
         print(f"Loading encoder from {config.retriever_model} on {config.device}...")
         self.encoder = Encoder(config)
         self.topk = config.topk
@@ -190,9 +218,45 @@ class QueryRequest(BaseModel):
     return_scores: bool = False
 
 
-app = FastAPI(title="IGPO Local Retrieval Service")
+app = FastAPI(title="Local Retrieval Service")
 retriever: Optional[DenseRetriever] = None
 config: Optional[RetrievalConfig] = None
+
+
+class QueryBatcher:
+    """Collect concurrent tool calls and serialize FAISS GPU access."""
+
+    def __init__(self, search, batch_size=32, wait=0.010):
+        self.search = search
+        self.batch_size = batch_size
+        self.wait = wait
+        self.pending = []
+
+    def submit(self, query, topk):
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        if not self.pending:
+            self.timer = loop.call_later(self.wait, self.flush)
+        self.pending.append((query, topk, future))
+        if len(self.pending) == self.batch_size:
+            self.timer.cancel()
+            self.flush()
+        return future
+
+    def flush(self):
+        batch, self.pending = self.pending, []
+        try:
+            docs, scores = self.search([q for q, _, _ in batch], max(k for _, k, _ in batch))
+            for i, (_, k, future) in enumerate(batch):
+                if not future.done():
+                    future.set_result((docs[i][:k], scores[i][:k]))
+        except Exception as exc:
+            for _, _, future in batch:
+                if not future.done():
+                    future.set_exception(exc)
+
+
+batcher: Optional[QueryBatcher] = None
 
 
 @app.get("/health")
@@ -201,19 +265,22 @@ def health() -> Dict[str, Any]:
 
 
 @app.post("/retrieve")
-def retrieve(request: QueryRequest) -> Dict[str, Any]:
-    if retriever is None or config is None:
+async def retrieve(request: QueryRequest) -> Dict[str, Any]:
+    if batcher is None or config is None:
         raise HTTPException(status_code=503, detail="Retriever is not initialized")
     if not request.queries or any(not query.strip() for query in request.queries):
         raise HTTPException(status_code=400, detail="queries must contain non-empty strings")
 
+    topk = config.topk if request.topk is None else request.topk
+    if not 1 <= topk <= 50:
+        raise HTTPException(status_code=400, detail="topk must be between 1 and 50")
     try:
-        results, scores = retriever.batch_search(request.queries, request.topk)
+        rows = await asyncio.gather(*(batcher.submit(q, topk) for q in request.queries))
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
     response = []
-    for query_results, query_scores in zip(results, scores):
+    for query_results, query_scores in rows:
         items = []
         for document, score in zip(query_results, query_scores):
             if request.return_scores:
@@ -235,11 +302,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--retriever_model", required=True, help="Encoder model path")
     parser.add_argument("--retriever_name", default="e5", help="Encoder family name")
     parser.add_argument("--topk", type=int, default=3)
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--shard_flat", action="store_true", help="Shard FlatIP over visible GPUs in FP16")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--batch_size", type=int, default=512)
+    parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--faiss_threads", type=int, default=16)
     parser.add_argument("--hnsw_ef_search", type=int, default=64)
     parser.add_argument("--no_fp16", action="store_true")
@@ -258,6 +326,7 @@ def build_config(args: argparse.Namespace) -> RetrievalConfig:
         device=args.device,
         faiss_threads=args.faiss_threads,
         hnsw_ef_search=args.hnsw_ef_search,
+        shard_flat=args.shard_flat,
     )
 
 
@@ -271,9 +340,12 @@ def main() -> None:
             "in-process. Start separate services on different ports for multiple GPUs."
         )
 
-    global config, retriever
+    global config, retriever, batcher
+    if args.batch_size <= 0:
+        raise ValueError("batch_size must be positive")
     config = build_config(args)
     retriever = DenseRetriever(config)
+    batcher = QueryBatcher(retriever.batch_search, config.batch_size)
     uvicorn.run(app, host=args.host, port=args.port, workers=1)
 
 

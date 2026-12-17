@@ -8,6 +8,8 @@ mock_mode: false
 # Search Engine: "google" (Serper API), "bing" (Azure Bing), or "local" (local retrieval service)
 search_engine: "local"
 search_top_k: 3
+max_queries_per_call: 1
+strict_tool_errors: true
 search_region: "us"
 search_lang: "en"
 

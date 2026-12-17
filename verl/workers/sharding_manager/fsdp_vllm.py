@@ -53,7 +53,11 @@ class FSDPVLLMShardingManager(BaseShardingManager):
         if inference_engine is None:
             self.model_runner = None
         else:
-            executor = inference_engine.llm_engine.model_executor
+            engine = inference_engine.llm_engine
+            if hasattr(engine, 'model_executor'):
+                executor = engine.model_executor
+            else:  # vLLM V1 with an in-process external launcher
+                executor = engine.engine_core.engine_core.model_executor
             # vllm <= 0.6.3 (customized mode): SPMDGPUExecutor uses self.worker
             # vllm >= 0.7    (spmd mode):       GPUExecutor uses driver_worker.worker
             if hasattr(executor, "driver_worker"):

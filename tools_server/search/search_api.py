@@ -242,6 +242,7 @@ def local_retrieval_search(
     Returns a list of dicts with 'title', 'link', 'snippet' keys so that
     the rest of the handler pipeline stays compatible.
     """
+    last_error = None
     for attempt in range(max_retries):
         try:
             response = requests.post(
@@ -256,10 +257,13 @@ def local_retrieval_search(
             data = response.json()
 
             # data["result"] is a list-of-lists: one list per query
-            docs = data.get("result", [[]])[0]  # only one query at a time
+            docs = data['result'][0]  # one query per request; accepts text or structured passages
 
             results = []
             for i, doc_text in enumerate(docs):
+                if isinstance(doc_text, dict):
+                    document = doc_text.get('document', doc_text)
+                    doc_text = document['contents']
                 # doc_text may start with a title like `"Title"\nContent`
                 # Extract title from first line if present
                 lines = doc_text.strip().split('\n', 1)
@@ -276,15 +280,17 @@ def local_retrieval_search(
                 })
 
             print(f"[Search] Local retrieval success: {len(results)} results for '{query}'")
-            return results
+            if len(results) < topk_rerank:
+                raise ValueError(f'Expected at least {topk_rerank} retrieved documents, got {len(results)}')
+            return results[:topk_rerank]
 
         except Exception as e:
+            last_error = e
             print(f"[Search] Local retrieval error (attempt {attempt + 1}/{max_retries}): {e}")
             if attempt < max_retries - 1:
                 time.sleep(retry_delay)
 
-    print(f"[Search] Local retrieval failed after {max_retries} attempts for '{query}'")
-    return []
+    raise RuntimeError(f'Local retrieval failed after {max_retries} attempts') from last_error
 
 
 def mock_search_results(query: str) -> List[Dict]:

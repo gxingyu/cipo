@@ -161,7 +161,11 @@ class ActorRolloutRefWorker(Worker):
         from torch import optim
         from torch.distributed.fsdp import CPUOffload, MixedPrecision
         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-        from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForVision2Seq
+        from transformers import AutoConfig, AutoModelForCausalLM
+        try:
+            from transformers import AutoModelForVision2Seq
+        except ImportError:
+            from transformers import AutoModelForImageTextToText as AutoModelForVision2Seq
 
         from verl.utils.model import get_generation_config, print_model_size, update_model_config
         from verl.utils.torch_dtypes import PrecisionType
@@ -630,6 +634,25 @@ class ActorRolloutRefWorker(Worker):
             log_gpu_memory_usage("After offload actor model during compute_log_prob", logger=logger)
 
         return output
+
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def compute_ealr(self, data: DataProto):
+        """CIPO pair scoring, on the unchanged old actor, before its update."""
+        assert self._is_actor
+        if self._is_offload_param:
+            load_fsdp_model_to_gpu(self.actor_module_fsdp)
+        try:
+            data = data.to(torch.cuda.current_device())
+            data.meta_info['micro_batch_size'] = self.config.rollout.log_prob_micro_batch_size_per_gpu
+            data.meta_info['temperature'] = self.config.rollout.temperature
+            result = DataProto.from_dict(self.actor.compute_ealr(data))
+            result = result.to('cpu')
+            if self.world_size > 1:
+                self.actor.actor_module._handle.reshard(True)
+            return result
+        finally:
+            if self._is_offload_param:
+                offload_fsdp_model_to_cpu(self.actor_module_fsdp)
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def compute_log_prob_masked_evidence(self, data: DataProto):

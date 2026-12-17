@@ -7,15 +7,17 @@ from typing import Dict, Any
 # Web Search Tool Definition
 WEB_SEARCH_TOOL = {
     "name": "web_search",
-    "description": "Search the web for information using Google or Bing.",
+    "description": "Search the local knowledge corpus and return the top 3 passages.",
     "inputs": {
         "query": {
             "type": "array",
             "items": {"type": "string"},
-            "description": "A list of search queries (1-3 queries recommended)"
+            "minItems": 1,
+            "maxItems": 1,
+            "description": "A list containing one search query"
         }
     },
-    "example": {"query": ["What is the capital of France?", "Paris population 2024"]}
+    "example": {"query": ["What is the capital of France?"]}
 }
 
 

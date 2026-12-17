@@ -30,6 +30,7 @@ import math
 
 from dataclasses import dataclass
 from tensordict import TensorDict
+from scrl.llm_agent.native_search import SearchTranscript, pack_transcripts, pad_ids
 from scrl.llm_agent.tensor_helper import TensorHelper, TensorConfig
 from verl import DataProto
 from verl.utils.torch_functional import get_response_mask, pad_2d_list_to_length
@@ -60,6 +61,10 @@ class GenerationConfig:
     info_gain_type: str = "prob_diff"
     # reward_mode: "igpo" (information gain, default) or "cipo" (CPMI-based evidence dependence)
     reward_mode: str = "igpo"
+    max_model_len: int = 32768
+    max_obs_length: int = 1024
+    response_length: int = 512
+    native_search_actions: bool = False
     
 
 class LLMGenerationManager:
@@ -171,7 +176,7 @@ class LLMGenerationManager:
             # Use first sequence as padding template
             pad_sequence = v[0:1].repeat(padding_size, *[1] * (len(v.shape) - 1))
             padded_batch[k] = torch.cat([v, pad_sequence], dim=0)
-        padded_active_batch = DataProto.from_dict(padded_batch)
+        padded_active_batch = DataProto.from_dict(padded_batch, meta_info=dict(active_batch.meta_info))
 
         # Generate with padded batch
         padded_output = self.actor_rollout_wg.generate_sequences(padded_active_batch)
@@ -289,6 +294,19 @@ class LLMGenerationManager:
         # Preserve the original meta_info (e.g. do_sample=False for validation) so that
         # every turn's generation call inherits the correct sampling configuration.
         gen_batch_meta_info = dict(gen_batch.meta_info) if gen_batch.meta_info else {}
+        gen_batch_meta_info.setdefault('eos_token_id', self.tokenizer.eos_token_id)
+        gen_batch_meta_info.setdefault('pad_token_id', self.tokenizer.pad_token_id)
+        reward_mode = self.config.reward_mode
+        if reward_mode not in ('search_r1', 'cipo', 'igpo'):
+            raise ValueError(f'Unknown search reward mode: {reward_mode}')
+        native_transcripts = None
+        if self.config.native_search_actions:
+            if reward_mode not in ('search_r1', 'cipo') or not self.codeact_env_disabled:
+                raise ValueError('Native search actions require the shared web-search outcome scorer')
+            gen_batch_meta_info['native_search_actions'] = True
+            native_transcripts = []
+        # Never mutate labels held by the trainer; all aliases are needed for EM.
+        ground_truths = copy.deepcopy(ground_truths)
 
         node_rank = int(os.environ["PET_NODE_RANK"])
         print(f"node {node_rank} gains {len(gen_batch.batch['input_ids'])} * {self.config.n} datas!", flush=True)
@@ -296,73 +314,75 @@ class LLMGenerationManager:
         
         messages_list = []
         agent_grpo_idx = []
-        for gt in ground_truths:
-            if "<|answer_split|>" in gt['ground_truth']:
-                gt['ground_truth'] = gt['ground_truth'].split("<|answer_split|>")[0]
-            _gt = gt['ground_truth'].strip()
-            if _gt.startswith('['):
-                parsed_gt = json.loads(_gt)
-                if isinstance(parsed_gt, list):
-                    label = 'true'
-                    for item in parsed_gt:
-                        if item['label'].lower() == 'false':
-                            label = 'false'
-                            break
-                    gt['ground_truth'] = label
+        # Only IGPO needs synthetic ground-truth continuations.
+        if reward_mode == 'igpo' and not self.is_validation:
+            for gt in ground_truths:
+                if "<|answer_split|>" in gt['ground_truth']:
+                    gt['ground_truth'] = gt['ground_truth'].split("<|answer_split|>")[0]
+                _gt = gt['ground_truth'].strip()
+                if _gt.startswith('['):
+                    parsed_gt = json.loads(_gt)
+                    if isinstance(parsed_gt, list):
+                        label = 'true'
+                        for item in parsed_gt:
+                            if item['label'].lower() == 'false':
+                                label = 'false'
+                                break
+                        gt['ground_truth'] = label
 
-        # Preprocess ground_truths to align with batch_size * n
-        ground_truths_rolling = []
-        for gt in ground_truths:
-            for _ in range(self.config.n):
-                ground_truths_rolling.append(gt)
+            # Preprocess ground_truths to align with batch_size * n
+            ground_truths_rolling = []
+            for gt in ground_truths:
+                for _ in range(self.config.n):
+                    ground_truths_rolling.append(gt)
 
-        # Use offset_mapping to precisely calculate ground truth token range
-        # Avoid index offset caused by subword tokenization boundary effects
-        PREFIX = "\nNow there's enough information to answer\n</think>\n<answer>\n"
-        SUFFIX = "\n</answer><|im_end|>"
+            # Use offset_mapping to precisely calculate ground truth token range
+            # Avoid index offset caused by subword tokenization boundary effects
+            PREFIX = "\nNow there's enough information to answer\n</think>\n<answer>\n"
+            SUFFIX = "\n</answer><|im_end|>"
         
-        pseudo_resps_with_gt = []
-        gt_idx = []
+            pseudo_resps_with_gt = []
+            gt_idx = []
         
-        for ground_truth in ground_truths_rolling:
-            gt_text = ground_truth['ground_truth']
-            full_text = f"{PREFIX}{gt_text}{SUFFIX}"
+            for ground_truth in ground_truths_rolling:
+                gt_text = ground_truth['ground_truth']
+                full_text = f"{PREFIX}{gt_text}{SUFFIX}"
             
-            # Use offset_mapping to get precise character-token mapping
-            encoding = self.tokenizer(full_text, return_tensors="pt", return_offsets_mapping=True)
-            token_ids = encoding['input_ids'].tolist()[0]
-            offset_mapping = encoding['offset_mapping'].tolist()[0]  # [(char_start, char_end), ...]
+                # Use offset_mapping to get precise character-token mapping
+                encoding = self.tokenizer(full_text, return_tensors="pt", return_offsets_mapping=True)
+                token_ids = encoding['input_ids'].tolist()[0]
+                offset_mapping = encoding['offset_mapping'].tolist()[0]  # [(char_start, char_end), ...]
             
-            pseudo_resps_with_gt.append(token_ids)
+                pseudo_resps_with_gt.append(token_ids)
             
-            if len(token_ids) == 0:
-                print(f"❗❗❗ EMPTY token_ids for ground_truth: '{gt_text}'")
-                gt_idx.append([0, 0])
-                continue
+                if len(token_ids) == 0:
+                    print(f"❗❗❗ EMPTY token_ids for ground_truth: '{gt_text}'")
+                    gt_idx.append([0, 0])
+                    continue
             
-            # Calculate ground truth position in original string
-            gt_char_start = len(PREFIX)
-            gt_char_end = len(PREFIX) + len(gt_text)
+                # Calculate ground truth position in original string
+                gt_char_start = len(PREFIX)
+                gt_char_end = len(PREFIX) + len(gt_text)
             
-            # Find precise token indices through offset_mapping
-            gt_token_start = None
-            gt_token_end = None
+                # Find precise token indices through offset_mapping
+                gt_token_start = None
+                gt_token_end = None
             
-            for token_idx, (char_start, char_end) in enumerate(offset_mapping):
-                # Find the first token covering gt_char_start
-                if gt_token_start is None and char_end > gt_char_start:
-                    gt_token_start = token_idx
-                # Find the last token covering gt content (char_start < gt_char_end)
-                if char_start < gt_char_end and char_end > 0:
-                    gt_token_end = token_idx + 1
+                for token_idx, (char_start, char_end) in enumerate(offset_mapping):
+                    # Find the first token covering gt_char_start
+                    if gt_token_start is None and char_end > gt_char_start:
+                        gt_token_start = token_idx
+                    # Find the last token covering gt content (char_start < gt_char_end)
+                    if char_start < gt_char_end and char_end > 0:
+                        gt_token_end = token_idx + 1
             
-            # Boundary check
-            if gt_token_start is None:
-                gt_token_start = len(token_ids)
-            if gt_token_end is None:
-                gt_token_end = len(token_ids)
+                # Boundary check
+                if gt_token_start is None:
+                    gt_token_start = len(token_ids)
+                if gt_token_end is None:
+                    gt_token_end = len(token_ids)
             
-            gt_idx.append([gt_token_start, gt_token_end])
+                gt_idx.append([gt_token_start, gt_token_end])
         
 
         for idx, query_content in enumerate(query_contents):
@@ -415,7 +435,7 @@ class LLMGenerationManager:
             print(f"[CIPO] CPMI reward mode enabled: collecting per-turn context+response for CPMI computation.")
 
         # Vectorized switch detection
-        use_vectorized_gt_logprob = is_vectorized_enabled() and (reward_mode == 'igpo')
+        use_vectorized_gt_logprob = is_vectorized_enabled() and (reward_mode == 'igpo') and not self.is_validation
         
         # ========== Vectorized computation: data collection structure ==========
         # When vectorization is enabled, delay GT log probs computation for batch processing after loop
@@ -435,39 +455,39 @@ class LLMGenerationManager:
             if VERIFY_VECTORIZED:
                 print(f"[IGPO] Verification mode: will also compute original mode for comparison")
 
-        for step in range(self.config.max_turns):
+        # max_turns bounds tool executions; allow one final generation afterwards.
+        for step in range(self.config.max_turns + 1):
             print(f"node {node_rank} step {step} start!")
             activate_messages_list = [messages_list[i] for i in activate_list]
 
             if activate_list == []:
                 break
-            try:
-                rollings_active = self.tokenizer.apply_chat_template(activate_messages_list, add_generation_prompt=True, tokenize=False)
-            except Exception as e:
-                print(f"Error in tokenizer.apply_chat_template: {e}")
-                # Fallback strategy: process each message individually
-                rollings_active = []
-                for msg in activate_messages_list:
-                    try:
-                        result = self.tokenizer.apply_chat_template([msg], add_generation_prompt=True, tokenize=False)
-                        rollings_active.extend(result)
-                    except Exception as inner_e:
-                        print(f"Failed to process message: {inner_e}")
-                        raise  # Cannot recover, raise exception
-    
             think = True
-            
-            if think:
-                rollings_active = [rolling + "<think>" for rolling in rollings_active]
+            if native_transcripts is not None and step > 0:
+                ids, attention = pad_ids([native_transcripts[i].context_ids() for i in activate_list],
+                                         self.tokenizer.pad_token_id, side='left')
+                rollings_active = {'input_ids': ids, 'attention_mask': attention}
             else:
-                rollings_active = [rolling for rolling in rollings_active]
-            
-            rollings_active = self.tokenizer(rollings_active, return_tensors="pt", padding=True)
-                
-            pad_mask = rollings_active['input_ids'] != self.tokenizer.pad_token_id
-            sorted_indices = pad_mask.to(torch.int64).argsort(dim=1, stable=True)
-            rollings_active['input_ids'] = rollings_active['input_ids'].gather(1, sorted_indices)
-            rollings_active['attention_mask'] = rollings_active['attention_mask'].gather(1, sorted_indices)
+                try:
+                    rendered = self.tokenizer.apply_chat_template(
+                        activate_messages_list, add_generation_prompt=True, tokenize=False)
+                except Exception as e:
+                    print(f"Error in tokenizer.apply_chat_template: {e}")
+                    rendered = self.tokenizer.apply_chat_template(
+                        [activate_messages_list[0]], add_generation_prompt=True, tokenize=False)
+                    for messages in activate_messages_list[1:]:
+                        rendered.extend(self.tokenizer.apply_chat_template(
+                            [messages], add_generation_prompt=True, tokenize=False))
+                rendered = [text if text.rstrip().endswith('<think>') else text + '<think>' for text in rendered]
+                rollings_active = self.tokenizer(rendered, return_tensors="pt", padding=True)
+                mask = rollings_active['attention_mask']
+                sorted_indices = mask.argsort(dim=1, stable=True)
+                rollings_active['input_ids'] = rollings_active['input_ids'].gather(1, sorted_indices)
+                rollings_active['attention_mask'] = mask.gather(1, sorted_indices)
+                if native_transcripts is not None:
+                    native_transcripts.extend(SearchTranscript(row[row_mask.bool()].tolist())
+                                              for row, row_mask in zip(rollings_active['input_ids'],
+                                                                       rollings_active['attention_mask']))
             
             attention_mask = rollings_active['attention_mask']
             rollings_active['position_ids'] = self.tensor_fn.create_position_ids(attention_mask)
@@ -482,185 +502,195 @@ class LLMGenerationManager:
                 meta_info=gen_batch_meta_info,
             )
             
-            if step == 0:
-                info_gain_rollings_active = copy.deepcopy(rollings_active)
-            else:
-                if info_gain_rollings_active.batch['input_ids'].shape[1] < rollings_active.batch['input_ids'].shape[1]:
-                    info_gain_rollings_active.batch['input_ids'] = F.pad(
-                        info_gain_rollings_active.batch['input_ids'], 
-                        pad=(0, rollings_active.batch['input_ids'].shape[1] - info_gain_rollings_active.batch['input_ids'].shape[1]),
-                        mode='constant',
-                        value=self.tokenizer.pad_token_id,
-                       )
-					
-                    info_gain_rollings_active.batch['attention_mask'] = F.pad(
-                        info_gain_rollings_active.batch['attention_mask'], 
-                        pad=(0, rollings_active.batch['attention_mask'].shape[1] - info_gain_rollings_active.batch['attention_mask'].shape[1]),
-                        mode='constant',
-                        value=0,  # attention_mask uses 0 for padding positions
-                        )
-
-                    info_gain_rollings_active.batch['position_ids'] = F.pad(
-                        info_gain_rollings_active.batch['position_ids'], 
-                        pad=(0, rollings_active.batch['position_ids'].shape[1] - info_gain_rollings_active.batch['position_ids'].shape[1]),
-                        mode='constant',
-                        value=0,  # position_ids uses 0 for padding
-                        )
-                
-                    for i in range(len(activate_list)):
-                        info_gain_rollings_active.batch['input_ids'][activate_list[i], :] = rollings_active.batch['input_ids'][i]
-                        info_gain_rollings_active.batch['attention_mask'][activate_list[i], :] = rollings_active.batch['attention_mask'][i]
-                        info_gain_rollings_active.batch['position_ids'][activate_list[i], :] = rollings_active.batch['position_ids'][i]
+            if reward_mode == 'igpo' and not self.is_validation:
+                if step == 0:
+                    info_gain_rollings_active = copy.deepcopy(rollings_active)
                 else:
-                    src_len = rollings_active.batch['input_ids'].shape[1]
-                    ig_len = info_gain_rollings_active.batch['input_ids'].shape[1]
-                    for i in range(len(activate_list)):
-                        idx = activate_list[i]
-                        info_gain_rollings_active.batch['input_ids'][idx, :src_len] = rollings_active.batch['input_ids'][i]
-                        info_gain_rollings_active.batch['attention_mask'][idx, :src_len] = rollings_active.batch['attention_mask'][i]
-                        info_gain_rollings_active.batch['position_ids'][idx, :src_len] = rollings_active.batch['position_ids'][i]
-                        if src_len < ig_len:
-                            info_gain_rollings_active.batch['input_ids'][idx, src_len:] = self.tokenizer.pad_token_id
-                            info_gain_rollings_active.batch['attention_mask'][idx, src_len:] = 0
-                            info_gain_rollings_active.batch['position_ids'][idx, src_len:] = 0
-            
-            pseudo_gen_output = self.pseudo_generate_sequences(info_gain_rollings_active, pseudo_resps_with_gt)
-            
-            # ========== GT LogProb computation (vectorized or immediate) ==========
-            if use_vectorized_gt_logprob and vectorized_data_collector is not None:
-                # Vectorized mode: collect data, delay computation
-                # Save current turn's pseudo_gen_output (need clone to avoid modification by subsequent operations)
-                pseudo_output_clone = DataProto.from_dict({
-                    'prompts': pseudo_gen_output.batch['prompts'].clone(),
-                    'responses': pseudo_gen_output.batch['responses'].clone(),
-                    'input_ids': pseudo_gen_output.batch['input_ids'].clone(),
-                    'attention_mask': pseudo_gen_output.batch['attention_mask'].clone(),
-                    'position_ids': pseudo_gen_output.batch['position_ids'].clone(),
-                })
-                vectorized_data_collector['pseudo_outputs_per_turn'].append(pseudo_output_clone)
-                vectorized_data_collector['activate_lists_per_turn'].append(list(activate_list))
-                
-                # ========== Verification: also compute original mode for comparison ==========
-                if VERIFY_VECTORIZED and original_mode_gt_values is not None:
-                    # Compute log_probs using original mode (immediate computation)
-                    verify_log_probs = self.actor_rollout_wg.compute_log_prob(pseudo_gen_output)
-                    info_gain_type = self.config.info_gain_type
-                    
-                    if step == 0:
-                        for i in activate_list:
-                            if gt_idx[i][0] >= gt_idx[i][1]:
-                                continue
-                            log_probs = verify_log_probs.batch['old_log_probs'][i, gt_idx[i][0]:gt_idx[i][1]]
-                            mean_log_prob = log_probs.mean().item()
-                            if math.isnan(mean_log_prob) or math.isinf(mean_log_prob):
-                                continue
-                            if info_gain_type == "log_prob_diff":
-                                original_mode_gt_values[i] = mean_log_prob
-                            else:
-                                original_mode_gt_values[i] = torch.exp(torch.tensor(mean_log_prob)).item()
-                    else:
-                        for i in activate_list:
-                            if gt_idx[i][0] >= gt_idx[i][1]:
-                                continue
-                            if i not in original_mode_gt_values:
-                                continue
-                            log_probs = verify_log_probs.batch['old_log_probs'][i, gt_idx[i][0]:gt_idx[i][1]]
-                            mean_log_prob = log_probs.mean().item()
-                            if math.isnan(mean_log_prob):
-                                continue
-                            if info_gain_type == "log_prob_diff":
-                                cur_value = mean_log_prob
-                                info_gain = cur_value - original_mode_gt_values[i]
-                            else:
-                                cur_value = torch.exp(torch.tensor(mean_log_prob)).item()
-                                info_gain = cur_value - original_mode_gt_values[i]
-                            if math.isnan(info_gain) or math.isinf(info_gain):
-                                continue
-                            original_mode_info_gains[i].append(info_gain)
-                            original_mode_gt_values[i] = cur_value
-            else:
-                # Original mode: immediate computation (IGPO path).
-                # Skip for CIPO mode: CIPO uses CPMI rewards computed separately after the loop.
-                # Without this guard, CIPO would double-append to info_gain_rewards
-                # (once here via IGPO path, once in the CPMI path below), causing info_gain_len = (chats_size-1)*2.
-                if reward_mode != 'cipo':
-                    pseudo_gen_output_log_probs = self.actor_rollout_wg.compute_log_prob(pseudo_gen_output)
-                    
-                    # ========== Compute info_gain_reward based on info_gain_type ==========
-                    # "prob_diff": Use probability difference exp(mean(log P_t)) - exp(mean(log P_{t-1}))
-                    # "log_prob_diff": Use log probability difference mean(log P_t) - mean(log P_{t-1})
-                    
-                    info_gain_type = self.config.info_gain_type  # "prob_diff" or "log_prob_diff"
-                    
-                    if step == 0:
-                        for i in activate_list:
-                            # Check if gt_idx range is valid
-                            if i >= len(gt_idx) or gt_idx[i][0] >= gt_idx[i][1]:
-                                continue
-                            log_probs = pseudo_gen_output_log_probs.batch['old_log_probs'][i, gt_idx[i][0]:gt_idx[i][1]]
-                            mean_log_prob = log_probs.mean().item()
-                            
-                            # Skip if mean_log_prob is nan or inf
-                            if math.isnan(mean_log_prob) or math.isinf(mean_log_prob):
-                                continue
-                            
-                            if info_gain_type == "log_prob_diff":
-                                gt_values[i] = mean_log_prob
-                            else:  # "prob_diff" (default)
-                                gt_values[i] = torch.exp(torch.tensor(mean_log_prob)).item()
-                            
-                            gt_log_probs_per_turn[i].append(log_probs.tolist())
-                            gt_entropys_per_turn[i].append(pseudo_gen_output_log_probs.batch['entropys'][i, gt_idx[i][0]:gt_idx[i][1]].tolist())
-                    else:
-                        for i in activate_list:
-                            # Check if gt_idx range is valid
-                            if gt_idx[i][0] >= gt_idx[i][1]:
-                                # Empty range, skip (don't compute info_gain)
-                                continue
-                            # Check if gt_values was initialized in step 0, skip if not to avoid KeyError/nan
-                            if i not in gt_values:
-                                continue
-                            log_probs = pseudo_gen_output_log_probs.batch['old_log_probs'][i, gt_idx[i][0]:gt_idx[i][1]]
-                            mean_log_prob = log_probs.mean().item()
-                            
-                            # Check for nan in mean_log_prob
-                            if math.isnan(mean_log_prob):
-                                info_gain_rewards[i].append(0.0)
-                                continue
-                            
-                            prev_value = gt_values[i]  # Save previous value for verification
-                            
-                            if info_gain_type == "log_prob_diff":
-                                # Use log probability difference
-                                cur_value = mean_log_prob
-                                info_gain = cur_value - gt_values[i]
-                            else:  # "prob_diff" (default)
-                                # Use probability difference
-                                cur_value = torch.exp(torch.tensor(mean_log_prob)).item()
-                                info_gain = cur_value - gt_values[i]
-                            
-                            # Check for nan/inf in info_gain
-                            if math.isnan(info_gain) or math.isinf(info_gain):
-                                info_gain_rewards[i].append(0.0)
-                                continue
-                            
-                            info_gain_rewards[i].append(info_gain)
-                            gt_values[i] = cur_value
-                            
-                            gt_log_probs_per_turn[i].append(log_probs.tolist())
-                            gt_entropys_per_turn[i].append(pseudo_gen_output_log_probs.batch['entropys'][i, gt_idx[i][0]:gt_idx[i][1]].tolist())
+                    if info_gain_rollings_active.batch['input_ids'].shape[1] < rollings_active.batch['input_ids'].shape[1]:
+                        info_gain_rollings_active.batch['input_ids'] = F.pad(
+                            info_gain_rollings_active.batch['input_ids'],
+                            pad=(0, rollings_active.batch['input_ids'].shape[1] - info_gain_rollings_active.batch['input_ids'].shape[1]),
+                            mode='constant',
+                            value=self.tokenizer.pad_token_id,
+                           )
+					
+                        info_gain_rollings_active.batch['attention_mask'] = F.pad(
+                            info_gain_rollings_active.batch['attention_mask'],
+                            pad=(0, rollings_active.batch['attention_mask'].shape[1] - info_gain_rollings_active.batch['attention_mask'].shape[1]),
+                            mode='constant',
+                            value=0,  # attention_mask uses 0 for padding positions
+                            )
 
+                        info_gain_rollings_active.batch['position_ids'] = F.pad(
+                            info_gain_rollings_active.batch['position_ids'],
+                            pad=(0, rollings_active.batch['position_ids'].shape[1] - info_gain_rollings_active.batch['position_ids'].shape[1]),
+                            mode='constant',
+                            value=0,  # position_ids uses 0 for padding
+                            )
+                
+                        for i in range(len(activate_list)):
+                            info_gain_rollings_active.batch['input_ids'][activate_list[i], :] = rollings_active.batch['input_ids'][i]
+                            info_gain_rollings_active.batch['attention_mask'][activate_list[i], :] = rollings_active.batch['attention_mask'][i]
+                            info_gain_rollings_active.batch['position_ids'][activate_list[i], :] = rollings_active.batch['position_ids'][i]
+                    else:
+                        src_len = rollings_active.batch['input_ids'].shape[1]
+                        ig_len = info_gain_rollings_active.batch['input_ids'].shape[1]
+                        for i in range(len(activate_list)):
+                            idx = activate_list[i]
+                            info_gain_rollings_active.batch['input_ids'][idx, :src_len] = rollings_active.batch['input_ids'][i]
+                            info_gain_rollings_active.batch['attention_mask'][idx, :src_len] = rollings_active.batch['attention_mask'][i]
+                            info_gain_rollings_active.batch['position_ids'][idx, :src_len] = rollings_active.batch['position_ids'][i]
+                            if src_len < ig_len:
+                                info_gain_rollings_active.batch['input_ids'][idx, src_len:] = self.tokenizer.pad_token_id
+                                info_gain_rollings_active.batch['attention_mask'][idx, src_len:] = 0
+                                info_gain_rollings_active.batch['position_ids'][idx, src_len:] = 0
+
+                pseudo_gen_output = self.pseudo_generate_sequences(info_gain_rollings_active, pseudo_resps_with_gt)
+
+                # ========== GT LogProb computation (vectorized or immediate) ==========
+                if use_vectorized_gt_logprob and vectorized_data_collector is not None:
+                    # Vectorized mode: collect data, delay computation
+                    # Save current turn's pseudo_gen_output (need clone to avoid modification by subsequent operations)
+                    pseudo_output_clone = DataProto.from_dict({
+                        'prompts': pseudo_gen_output.batch['prompts'].clone(),
+                        'responses': pseudo_gen_output.batch['responses'].clone(),
+                        'input_ids': pseudo_gen_output.batch['input_ids'].clone(),
+                        'attention_mask': pseudo_gen_output.batch['attention_mask'].clone(),
+                        'position_ids': pseudo_gen_output.batch['position_ids'].clone(),
+                    })
+                    vectorized_data_collector['pseudo_outputs_per_turn'].append(pseudo_output_clone)
+                    vectorized_data_collector['activate_lists_per_turn'].append(list(activate_list))
+
+                    # ========== Verification: also compute original mode for comparison ==========
+                    if VERIFY_VECTORIZED and original_mode_gt_values is not None:
+                        # Compute log_probs using original mode (immediate computation)
+                        verify_log_probs = self.actor_rollout_wg.compute_log_prob(pseudo_gen_output)
+                        info_gain_type = self.config.info_gain_type
+
+                        if step == 0:
+                            for i in activate_list:
+                                if gt_idx[i][0] >= gt_idx[i][1]:
+                                    continue
+                                log_probs = verify_log_probs.batch['old_log_probs'][i, gt_idx[i][0]:gt_idx[i][1]]
+                                mean_log_prob = log_probs.mean().item()
+                                if math.isnan(mean_log_prob) or math.isinf(mean_log_prob):
+                                    continue
+                                if info_gain_type == "log_prob_diff":
+                                    original_mode_gt_values[i] = mean_log_prob
+                                else:
+                                    original_mode_gt_values[i] = torch.exp(torch.tensor(mean_log_prob)).item()
+                        else:
+                            for i in activate_list:
+                                if gt_idx[i][0] >= gt_idx[i][1]:
+                                    continue
+                                if i not in original_mode_gt_values:
+                                    continue
+                                log_probs = verify_log_probs.batch['old_log_probs'][i, gt_idx[i][0]:gt_idx[i][1]]
+                                mean_log_prob = log_probs.mean().item()
+                                if math.isnan(mean_log_prob):
+                                    continue
+                                if info_gain_type == "log_prob_diff":
+                                    cur_value = mean_log_prob
+                                    info_gain = cur_value - original_mode_gt_values[i]
+                                else:
+                                    cur_value = torch.exp(torch.tensor(mean_log_prob)).item()
+                                    info_gain = cur_value - original_mode_gt_values[i]
+                                if math.isnan(info_gain) or math.isinf(info_gain):
+                                    continue
+                                original_mode_info_gains[i].append(info_gain)
+                                original_mode_gt_values[i] = cur_value
+                else:
+                    # Original mode: immediate computation (IGPO path).
+                    # Skip for CIPO mode: CIPO uses CPMI rewards computed separately after the loop.
+                    # Without this guard, CIPO would double-append to info_gain_rewards
+                    # (once here via IGPO path, once in the CPMI path below), causing info_gain_len = (chats_size-1)*2.
+                    if reward_mode != 'cipo':
+                        pseudo_gen_output_log_probs = self.actor_rollout_wg.compute_log_prob(pseudo_gen_output)
+            
+                        # ========== Compute info_gain_reward based on info_gain_type ==========
+                        # "prob_diff": Use probability difference exp(mean(log P_t)) - exp(mean(log P_{t-1}))
+                        # "log_prob_diff": Use log probability difference mean(log P_t) - mean(log P_{t-1})
+            
+                        info_gain_type = self.config.info_gain_type  # "prob_diff" or "log_prob_diff"
+                
+                        if step == 0:
+                            for i in activate_list:
+                                # Check if gt_idx range is valid
+                                if i >= len(gt_idx) or gt_idx[i][0] >= gt_idx[i][1]:
+                                    continue
+                                log_probs = pseudo_gen_output_log_probs.batch['old_log_probs'][i, gt_idx[i][0]:gt_idx[i][1]]
+                                mean_log_prob = log_probs.mean().item()
+                    
+                                # Skip if mean_log_prob is nan or inf
+                                if math.isnan(mean_log_prob) or math.isinf(mean_log_prob):
+                                    continue
+                    
+                                if info_gain_type == "log_prob_diff":
+                                    gt_values[i] = mean_log_prob
+                                else:  # "prob_diff" (default)
+                                    gt_values[i] = torch.exp(torch.tensor(mean_log_prob)).item()
+                    
+                                gt_log_probs_per_turn[i].append(log_probs.tolist())
+                                gt_entropys_per_turn[i].append(pseudo_gen_output_log_probs.batch['entropys'][i, gt_idx[i][0]:gt_idx[i][1]].tolist())
+                        else:
+                            for i in activate_list:
+                                # Check if gt_idx range is valid
+                                if gt_idx[i][0] >= gt_idx[i][1]:
+                                    # Empty range, skip (don't compute info_gain)
+                                    continue
+                                # Check if gt_values was initialized in step 0, skip if not to avoid KeyError/nan
+                                if i not in gt_values:
+                                    continue
+                                log_probs = pseudo_gen_output_log_probs.batch['old_log_probs'][i, gt_idx[i][0]:gt_idx[i][1]]
+                                mean_log_prob = log_probs.mean().item()
+                    
+                                # Check for nan in mean_log_prob
+                                if math.isnan(mean_log_prob):
+                                    info_gain_rewards[i].append(0.0)
+                                    continue
+                            
+                                prev_value = gt_values[i]  # Save previous value for verification
+                            
+                                if info_gain_type == "log_prob_diff":
+                                    # Use log probability difference
+                                    cur_value = mean_log_prob
+                                    info_gain = cur_value - gt_values[i]
+                                else:  # "prob_diff" (default)
+                                    # Use probability difference
+                                    cur_value = torch.exp(torch.tensor(mean_log_prob)).item()
+                                    info_gain = cur_value - gt_values[i]
+                            
+                                # Check for nan/inf in info_gain
+                                if math.isnan(info_gain) or math.isinf(info_gain):
+                                    info_gain_rewards[i].append(0.0)
+                                    continue
+                            
+                                info_gain_rewards[i].append(info_gain)
+                                gt_values[i] = cur_value
+                            
+                                gt_log_probs_per_turn[i].append(log_probs.tolist())
+                                gt_entropys_per_turn[i].append(pseudo_gen_output_log_probs.batch['entropys'][i, gt_idx[i][0]:gt_idx[i][1]].tolist())
+                            
+            if rollings_active.batch['input_ids'].shape[1] + self.config.response_length > self.config.max_model_len:
+                raise ValueError('Search transcript exceeds the shared context budget')
             gen_output = self._generate_with_gpu_padding(rollings_active)
             
             meta_info = gen_output.meta_info
             print(f"node {node_rank}, turn {step} gen_output {len(gen_output.batch['responses'])} datas")
 
+            if native_transcripts is not None:
+                generated = gen_output.batch['responses']
+                lengths = gen_output.batch['sampled_response_lengths'].tolist()
+                for idx, ids, length in zip(activate_list, generated, lengths, strict=True):
+                    if not 0 <= length <= len(ids):
+                        raise ValueError('Invalid sampled response length')
+                    native_transcripts[idx].add_action(ids[:length].tolist(), step)
             results = self.parse_response(gen_output.batch['responses'], think=think)
             assert len(results) == len(activate_list)  # After each round update, result count equals active query count
             activate_list_copy = []
             tool_call_list = []
             for i in range(len(results)):
-                if results[i][0]:
+                if results[i][0] or step == self.config.max_turns:
                     message_string_list[activate_list[i]] = self.tokenizer.decode(rollings_active.batch['input_ids'][i], skip_special_tokens=False).replace("<|endoftext|>", "") + self.tokenizer.decode(gen_output.batch['responses'][i], skip_special_tokens=False).replace("<|endoftext|>", "")
                 else:
                     activate_list_copy.append(activate_list[i])
@@ -669,6 +699,12 @@ class LLMGenerationManager:
             tool_call_list = self.execute_predictions(tool_call_list,len(messages_list))
             print(f"node {node_rank}, turn {step} tool_call_list {len(tool_call_list)} datas")
             for i in range(len(tool_call_list)):
+                content = tool_call_list[i]['content']
+                if not isinstance(content, str):
+                    content = json.dumps(content, ensure_ascii=False)
+                content_ids = self.tokenizer.encode(content, add_special_tokens=False)
+                tool_call_list[i]['content'] = self.tokenizer.decode(
+                    content_ids[:self.config.max_obs_length], skip_special_tokens=False)
                 if not self.codeact_env_disabled:  # code act enabled
                     messages_list[tool_call_list[i]['idx']].append(
                         {
@@ -694,13 +730,10 @@ class LLMGenerationManager:
                     messages_list[tool_call_list[i]['idx']].append(
                         {
                             "role": "assistant", 
-                            "content": "<think>" + tool_call_list[i]['think'] + "</think>", 
-                            "tool_calls": [
-                                            {
-                                                "type": "function", 
-                                                "function": tool_call_list[i]['tool_call']
-                                            }
-                                        ]
+                            # Preserve generated tool-call text instead of reformatting its JSON.
+                            "content": "<think>" + self.tokenizer.decode(
+                                gen_output.batch['responses'][activate_list.index(tool_call_list[i]['idx'])],
+                                skip_special_tokens=False).split('<|im_end|>')[0].replace('<|endoftext|>', ''),
                         }
                     )
                     try:
@@ -719,6 +752,9 @@ class LLMGenerationManager:
                                 "content": 'Return format error, tool call failed'
                             }
                         )
+                    if native_transcripts is not None:
+                        idx = tool_call_list[i]['idx']
+                        native_transcripts[idx].add_tool(self.tokenizer, messages_list[idx])
             # ========== CIPO: collect per-turn data for CPMI computation ==========
             # For CPMI we need:
             #   - The FULL context (prompt) at this turn, which includes the latest <tool_response> evidence block
@@ -738,6 +774,10 @@ class LLMGenerationManager:
                     # response_input_ids: [len(activate_list), response_len] - what the model generated
                     'response_input_ids': gen_output.batch['responses'].clone(),
                 })
+                if native_transcripts is not None:
+                    width = gen_output.batch['responses'].shape[1]
+                    cpmi_data_collector['turns'][-1]['response_attention_mask'] = (
+                        torch.arange(width) < gen_output.batch['sampled_response_lengths'].cpu().unsqueeze(1))
 
             print(f"Turn {step} ended, node {node_rank} originally had {len(activate_list)} queries, now has {len(activate_list_copy)} queries")
             activate_list = activate_list_copy
@@ -1007,196 +1047,29 @@ class LLMGenerationManager:
             else:
                 print(f"[IGPO] Vectorized GT LogProb: No turns collected (all samples may have finished early)")
         
-        # ========== CIPO: compute CPMI step-level rewards after the main loop ==========
-        # CPMI rewards are only used during training to update the policy.
-        # During validation we only care about final answer quality (F1/EM),
-        # so skip the expensive CPMI forward passes entirely.
-        if reward_mode == 'cipo' and cpmi_data_collector is not None and not self.is_validation:
-            num_samples = cpmi_data_collector['num_samples']
-            turns_data = cpmi_data_collector['turns']
-            print(f"[CIPO] Computing CPMI rewards over {len(turns_data)} collected turns...")
-
-            # Tokenize the <tool_response> template boundaries so we can locate evidence tokens.
-            # In the Qwen chat template, tool responses are enclosed with:
-            #   <tool_response>\n ... \n</tool_response>
-            #
-            # IMPORTANT: Due to Qwen tokenizer byte-pair merging, when '<tool_response>' appears
-            # before a newline in context, the '>' and '\n' are merged into a single token '>\n'.
-            # Therefore we use the 3-token prefix '<tool_response' (without '>') to reliably
-            # locate the open tag boundary.  The close tag '</tool_response>' does NOT suffer
-            # from this issue (it is followed by '<|im_end|>' which doesn't cause merging).
-            tool_resp_open_prefix_ids  = self.tokenizer.encode("<tool_response", add_special_tokens=False)   # 3 tokens
-            tool_resp_close_ids = self.tokenizer.encode("</tool_response>", add_special_tokens=False)
-
-            def _find_last_evidence_span(input_ids_1d: torch.Tensor):
-                """Return (start, end) token indices of the LAST <tool_response>...</tool_response> block.
-                Returns (None, None) if not found.
-
-                NOTE: We match the open tag using the prefix '<tool_response' (without '>') to
-                handle the case where '>\n' is tokenised as a single token in context.
-                The end boundary uses the full '</tool_response>' sequence.
-                """
-                ids = input_ids_1d.tolist()
-                open_pfx_len = len(tool_resp_open_prefix_ids)
-                close_len    = len(tool_resp_close_ids)
-                # Find all positions where '<tool_response' prefix occurs
-                open_positions = []
-                for pos in range(len(ids) - open_pfx_len + 1):
-                    if ids[pos:pos + open_pfx_len] == tool_resp_open_prefix_ids:
-                        open_positions.append(pos)
-                if not open_positions:
-                    return None, None
-                last_open = open_positions[-1]
-                # The open tag may be 3 tokens ('<tool_response' prefix) + 1 token ('>' or '>\n')
-                # We skip the prefix + 1 extra token to get past '>'/'>\n'
-                search_start = last_open + open_pfx_len + 1
-                # Find the close tag that follows the last open
-                for pos in range(search_start, len(ids) - close_len + 1):
-                    if ids[pos:pos + close_len] == tool_resp_close_ids:
-                        return last_open, pos + close_len  # exclusive end
-                return None, None
-
-            def _find_think_span(response_ids_1d: torch.Tensor):
-                """Return (start, end) token indices of the <think>...</think> span in the response.
-                The generation always starts with <think> (because the prompt ends with '<think>').
-                So we look for </think> to find the end; the start is token 0 (or right after pad tokens).
-                Returns (start, end) exclusive-end; returns (None, None) if </think> not found."""
-                ids = response_ids_1d.tolist()
-                close_think_ids = self.tokenizer.encode("</think>", add_special_tokens=False)
-                close_len = len(close_think_ids)
-                # Find where non-pad content starts
-                pad_id = self.tokenizer.pad_token_id
-                start = 0
-                while start < len(ids) and ids[start] == pad_id:
-                    start += 1
-                # Find </think>
-                for pos in range(start, len(ids) - close_len + 1):
-                    if ids[pos:pos + close_len] == close_think_ids:
-                        return start, pos + close_len  # include </think> tokens
-                return start, len(ids)  # fallback: use all response tokens
-
-            for turn_data in turns_data:
-                step = turn_data['step']
-                active_list = turn_data['activate_list']
-                prompt_ids = turn_data['prompt_input_ids']       # [B_active, P]
-                prompt_attn = turn_data['prompt_attention_mask'] # [B_active, P]
-                prompt_pos  = turn_data['prompt_position_ids']   # [B_active, P]
-                resp_ids    = turn_data['response_input_ids']    # [B_active, R]
-
-                batch_active = prompt_ids.shape[0]
-                P = prompt_ids.shape[1]
-                R = resp_ids.shape[1]
-
-                # Build full sequence: [prompt | response]
-                full_ids  = torch.cat([prompt_ids, resp_ids], dim=1)          # [B, P+R]
-                resp_attn = (resp_ids != self.tokenizer.pad_token_id).long()
-                full_attn = torch.cat([prompt_attn, resp_attn], dim=1)        # [B, P+R]
-
-                # Build position_ids for response (continuation)
-                last_valid_pos = (prompt_attn.sum(dim=1, keepdim=True).long() - 1).clamp(min=0)
-                resp_delta = torch.arange(1, R + 1, device=prompt_pos.device).unsqueeze(0).expand(batch_active, -1)
-                resp_pos   = last_valid_pos + resp_delta
-                full_pos   = torch.cat([prompt_pos, resp_pos], dim=1)         # [B, P+R]
-
-                # Build evidence_token_mask: [B, P+R], True where evidence tokens are in prompt
-                evidence_token_mask = torch.zeros_like(full_ids, dtype=torch.bool)
-                has_evidence = []
-                think_spans = []  # (start_in_response, end_in_response) for each sample
-
-                for local_idx in range(batch_active):
-                    # Locate evidence in prompt
-                    ev_start, ev_end = _find_last_evidence_span(prompt_ids[local_idx])
-                    if ev_start is not None:
-                        evidence_token_mask[local_idx, ev_start:ev_end] = True
-                        has_evidence.append(True)
-                    else:
-                        has_evidence.append(False)
-
-                    # Locate <think> span in response (relative to response start, i.e., offset P)
-                    th_start, th_end = _find_think_span(resp_ids[local_idx])
-                    think_spans.append((th_start, th_end))
-
-                # Only compute CPMI for samples that actually have evidence at this turn
-                valid_indices = [idx for idx, he in enumerate(has_evidence) if he]
-                if not valid_indices:
-                    # No evidence this turn — no CPMI reward to compute
-                    continue
-
-                # ── Pad batch to multiple of num_gpus ────────────────────────
-                # DP_COMPUTE_PROTO dispatch requires batch_size % world_size == 0.
-                # batch_active shrinks each turn as samples emit <answer>, so it
-                # may no longer be divisible.  Pad with a copy of the first row,
-                # then trim the result back to batch_active after the call.
-                num_gpus = self.config.num_gpus * self.config.nnodes
-                pad_size = 0
-                if num_gpus > 1 and batch_active % num_gpus != 0:
-                    pad_size = num_gpus - (batch_active % num_gpus)
-
-                def _pad_rows(t):
-                    return torch.cat([t, t[0:1].expand(pad_size, *t.shape[1:])], dim=0)
-
-                if pad_size > 0:
-                    full_ids_p  = _pad_rows(full_ids)
-                    full_attn_p = _pad_rows(full_attn)
-                    full_pos_p  = _pad_rows(full_pos)
-                    resp_ids_p  = _pad_rows(resp_ids)
-                    evmask_p    = _pad_rows(evidence_token_mask)
-                else:
-                    full_ids_p, full_attn_p, full_pos_p = full_ids, full_attn, full_pos
-                    resp_ids_p = resp_ids
-                    evmask_p   = evidence_token_mask
-
-                # --- Evidence-visible scoring (l_evd) ---
-                cpmi_batch = DataProto.from_dict({
-                    'prompts':        full_ids_p[:, :P],
-                    'responses':      resp_ids_p,
-                    'input_ids':      full_ids_p,
-                    'attention_mask': full_attn_p,
-                    'position_ids':   full_pos_p,
-                })
-                evd_log_probs_result = self.actor_rollout_wg.compute_log_prob(cpmi_batch)
-                evd_log_probs = evd_log_probs_result.batch['old_log_probs'][:batch_active]  # trim pad
-
-                # --- Masked-evidence scoring (l_prior) ---
-                cpmi_batch_masked = DataProto.from_dict({
-                    'prompts':             full_ids_p[:, :P],
-                    'responses':           resp_ids_p,
-                    'input_ids':           full_ids_p,
-                    'attention_mask':      full_attn_p,
-                    'position_ids':        full_pos_p,
-                    'evidence_token_mask': evmask_p,
-                })
-                prior_log_probs_result = self.actor_rollout_wg.compute_log_prob_masked_evidence(cpmi_batch_masked)
-                prior_log_probs = prior_log_probs_result.batch['old_log_probs'][:batch_active]  # trim pad
-
-                # --- Compute CPMI = (l_evd - l_prior) / len(<think>) for each valid sample ---
-                for local_idx in valid_indices:
-                    global_idx = active_list[local_idx]
-                    th_start, th_end = think_spans[local_idx]
-                    think_len = th_end - th_start
-                    if think_len <= 0:
-                        continue
-
-                    # log_probs from compute_log_prob are [B, R], indexed by response token position
-                    l_evd_vals  = evd_log_probs[local_idx, th_start:th_end]
-                    l_prior_vals = prior_log_probs[local_idx, th_start:th_end]
-
-                    l_evd_mean   = l_evd_vals.sum().item() / think_len
-                    l_prior_mean = l_prior_vals.sum().item() / think_len
-                    cpmi_val = l_evd_mean - l_prior_mean
-
-                    if math.isnan(cpmi_val) or math.isinf(cpmi_val):
-                        continue
-
-                    info_gain_rewards[global_idx].append(cpmi_val)
-
-            total_cpmi = sum(len(r) for r in info_gain_rewards)
-            print(f"[CIPO] CPMI computation done: {total_cpmi} turn-level rewards across {num_samples} samples.")
+        cipo_records = None
+        cipo_seconds = 0.0
+        if reward_mode == 'cipo' and not self.is_validation:
+            from scrl.llm_agent.cipo import score_collected_turns
+            import time
+            started = time.monotonic()
+            cipo_records = score_collected_turns(
+                self.tokenizer, self.actor_rollout_wg, cpmi_data_collector['turns'],
+                len(messages_list), self.config.num_gpus * self.config.nnodes)
+            info_gain_rewards = [[entry['reward'] for entry in trajectory[:-1]] for trajectory in cipo_records]
+            cipo_seconds = time.monotonic() - started
 
         # Save gt_log_probs to local output directory (uncomment for debugging if needed)
         # gt_log_probs_path = os.path.join(output_dir, f"gt_log_probs_{global_steps}.json")
         # with open(gt_log_probs_path, 'w') as f:
         #     json.dump({"gt_log_probs_per_turn": gt_log_probs_per_turn, "gt_entropys_per_turn": gt_entropys_per_turn}, f)
+
+        if native_transcripts is not None:
+            message_tensor, turn_ids = pack_transcripts(native_transcripts, self.tokenizer.pad_token_id)
+            message_string_list = self.tokenizer.batch_decode([row.context_ids() for row in native_transcripts])
+            return self._finish_search_rollout(message_string_list, messages_list, message_tensor, meta_info,
+                                               agent_grpo_idx, info_gain_rewards, cipo_records,
+                                               cipo_seconds, turn_ids)
 
         if activate_list != []:
             for i in activate_list:
@@ -1224,6 +1097,11 @@ class LLMGenerationManager:
         _tokenized_responses = self.tokenizer(response_str_list, return_tensors="pt", padding=True)
         responses = _tokenized_responses['input_ids']
         responses_attention_mask = _tokenized_responses['attention_mask']
+        if responses.shape[1] == 0:
+            # Keep a padding column for downstream response slices; it is never
+            # an action or a generated token and carries zero attention/loss.
+            responses = torch.full((len(response_str_list), 1), self.tokenizer.pad_token_id, dtype=torch.long)
+            responses_attention_mask = torch.zeros_like(responses)
         attention_mask = torch.cat((prompts_attention_mask, responses_attention_mask), dim=-1)
         position_ids = self.tensor_fn.create_position_ids(attention_mask)
         
@@ -1234,10 +1112,22 @@ class LLMGenerationManager:
             'attention_mask': attention_mask,
             'position_ids': position_ids,
         })
-        message_tensor.meta_info.update(meta_info)
-        message_tensor.non_tensor_batch['agent_grpo_idx'] = np.array(agent_grpo_idx, dtype=object)
+        return self._finish_search_rollout(message_string_list, messages_list, message_tensor, meta_info,
+                                           agent_grpo_idx, info_gain_rewards, cipo_records, cipo_seconds)
+
+    def _finish_search_rollout(self, text, histories, output, meta_info, group_indices,
+                               process_rewards, cipo_records, scoring_seconds, turn_ids=None):
+        output.meta_info.update(meta_info)
+        output.meta_info['turns_stats'] = [
+            1 + sum(message['role'] == 'assistant' for message in history)
+            for history in histories]
+        output.meta_info['search_counts'] = [
+            sum(message['role'] == 'tool' for message in history)
+            for history in histories]
+        if cipo_records is not None:
+            from scrl.llm_agent.cipo import attach_turn_metadata
+            attach_turn_metadata(output, cipo_records, self.tokenizer, native_turn_ids=turn_ids)
+            output.meta_info['cipo_scoring_seconds'] = scoring_seconds
+        output.non_tensor_batch['agent_grpo_idx'] = np.array(group_indices, dtype=object)
         print("generation completed")
-
-        print(f"node {node_rank} message_string_list {len(message_string_list)}")
-
-        return message_string_list, message_tensor, info_gain_rewards
+        return text, output, process_rewards

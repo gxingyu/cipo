@@ -23,14 +23,72 @@ from verl.utils.reward_score import _default_compute_score
 class NaiveRewardManager:
     """The reward manager."""
 
-    def __init__(self, tokenizer, num_examine, compute_score=None, reward_fn_key="data_source") -> None:
+    def __init__(self, tokenizer, num_examine, compute_score=None, reward_fn_key="data_source",
+                 reward_mode="igpo", outcome_reward=None) -> None:
         self.tokenizer = tokenizer
         self.num_examine = num_examine  # the number of batches of decoded responses to print to the console
         self.compute_score = compute_score or _default_compute_score
         self.reward_fn_key = reward_fn_key
+        self.reward_mode = reward_mode
+        self.outcome_reward = outcome_reward
+
+    def _shared_outcome(self, data, return_dict, info_gain_rewards, is_validation):
+        from verl.utils.reward_score.search_outcome import assistant_response_mask, score_outcome
+
+        responses = data.batch['responses']
+        attention = data.batch['attention_mask'][:, -responses.shape[1]:] if responses.shape[1] else responses
+        action_mask = data.batch.get('loss_mask', None)
+        if action_mask is None:
+            action_mask = assistant_response_mask(responses, attention, self.tokenizer)
+        rewards = torch.zeros_like(responses, dtype=torch.float32)
+        metrics = defaultdict(list)
+        for row in range(len(data)):
+            item = data[row]
+            generated = responses[row][action_mask[row].bool()]
+            text = self.tokenizer.decode(generated, skip_special_tokens=False)
+            outcome = score_outcome(text, item.non_tensor_batch['reward_model']['ground_truth'])
+            for key, value in outcome.items():
+                metrics[key].append(value)
+            positions = action_mask[row].nonzero(as_tuple=True)[0]
+            metrics['empty_action'].append(float(not len(positions)))
+            if not len(positions):
+                if any(outcome.values()):
+                    raise ValueError('A tokenless trajectory cannot have a nonzero outcome')
+                continue  # EM/F1=0; keep the sample, with no artificial reward/loss token.
+            if self.reward_mode not in ('search_r1', 'cipo') and not is_validation:
+                length = int(attention[row].sum())
+                transcript = self.tokenizer.decode(responses[row, :length], skip_special_tokens=False)
+                dense = self.compute_score(
+                    data_source=item.non_tensor_batch[self.reward_fn_key], prompt_str='',
+                    solution_str=transcript, ground_truth=item.non_tensor_batch['reward_model']['ground_truth'],
+                    val_type='em', info_gain_reward=info_gain_rewards[row] if info_gain_rewards else [],
+                    tokenizer=self.tokenizer, is_validation=False,
+                )
+                if len(dense) != length:
+                    raise ValueError(f'Reward token alignment mismatch: {len(dense)} != {length}')
+                # Legacy turn boundaries follow tool observations. Anchor each
+                # process signal to the preceding generated action, so applying
+                # the shared action mask cannot silently discard CIPO rewards.
+                dense[-1] = 0  # replace the legacy terminal outcome below
+                for boundary, value in enumerate(dense):
+                    if value:
+                        preceding = positions[positions <= boundary]
+                        if not len(preceding):
+                            raise ValueError('Process reward precedes the first action')
+                        rewards[row, preceding[-1]] += value
+            rewards[row, positions[-1]] = outcome[self.outcome_reward]
+        if is_validation:
+            return {'reward_tensor': rewards, 'f1_scores': metrics['f1'],
+                    'noformatf1_scores': metrics['f1'], 'em_scores': metrics['em'],
+                    'format_scores': metrics['format_valid']}
+        if return_dict:
+            return {'reward_tensor': rewards, 'reward_extra_info': dict(metrics)}
+        return rewards
 
     def __call__(self, data: DataProto, return_dict=False, val_type='f1', info_gain_rewards=None, is_validation=False):
         """We will expand this function gradually based on the available datasets"""
+        if self.outcome_reward is not None:
+            return self._shared_outcome(data, return_dict, info_gain_rewards, is_validation)
         data_str = str(data)
         if is_validation:
             f1_scores = []

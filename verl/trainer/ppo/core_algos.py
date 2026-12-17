@@ -285,6 +285,167 @@ def compute_gae_advantage_return(
 
 
 # NOTE(sgm): this implementation only consider outcome supervision, where the reward is a scalar.
+def compute_search_r1_outcome_advantage(token_level_rewards, response_mask, index,
+                                       epsilon=1e-6, norm_adv_by_std_in_grpo=True):
+    """Standard outcome-only GRPO, broadcast to every generated action token."""
+    with torch.no_grad():
+        scores = token_level_rewards.sum(dim=-1)
+        groups = {}
+        for row, uid in enumerate(index):
+            groups.setdefault(uid, []).append(row)
+        scalar = torch.zeros_like(scores)
+        for rows in groups.values():
+            if len(rows) < 2:
+                raise ValueError('Search-R1 GRPO needs at least two trajectories per question')
+            values = scores[rows]
+            advantages = values - values.mean()
+            if norm_adv_by_std_in_grpo:
+                advantages = advantages / (values.std() + epsilon)
+            scalar[rows] = advantages
+        advantages = scalar.unsqueeze(-1) * response_mask
+    return advantages, advantages
+
+
+def compute_cipo_advantage(token_level_rewards, response_mask, index, turn_ids, turn_data,
+                           gamma=1.0, process_weight=1.0, norm_adv_by_std_in_grpo=True,
+                           advantage_mode='legacy_additive', success_scale=0.3,
+                           calibration_min_count=2, calibration_std_floor=0.05, shuffle_seed=None,
+                           failed_group_scores=None, failed_group_scale=0.0, turn_credit_mode='full'):
+    """Search-R1 outcome advantages with separately calibrated local EALR.
+
+    Transition E_t -> a_(t+1) is credited to turn t. Explicit turn identifiers
+    retain genuine zero rewards and make row reordering independent of grouping.
+    bounded_local adjusts both successful and failed trajectories by at most
+    success_scale * abs(outcome), without changing the outcome advantage sign.
+    Turn credit variants reassign calibrated scores at the same source turn.
+    """
+    import copy
+    if gamma != 1.0:
+        raise ValueError('The matched CIPO experiment retains baseline gamma=1')
+    if advantage_mode not in ('legacy_additive', 'success_local', 'bounded_local'):
+        raise ValueError(f'Unknown CIPO advantage mode: {advantage_mode}')
+    if not np.isfinite(process_weight) or process_weight < 0:
+        raise ValueError('CIPO process weight must be finite and nonnegative')
+    if not 0 <= success_scale < 1 or calibration_min_count < 2 or calibration_std_floor <= 0:
+        raise ValueError('Invalid bounded CIPO calibration parameters')
+    if shuffle_seed is not None and advantage_mode != 'bounded_local':
+        raise ValueError('The within-pool shuffle control requires bounded_local')
+    if turn_credit_mode not in ('full', 'search_turn_mean', 'shuffle_by_turn'):
+        raise ValueError(f'Unknown CIPO turn credit mode: {turn_credit_mode}')
+    if turn_credit_mode != 'full' and advantage_mode != 'bounded_local':
+        raise ValueError('Turn-specific CIPO credit requires bounded_local')
+    if ((turn_credit_mode == 'shuffle_by_turn' and shuffle_seed is None)
+            or (turn_credit_mode == 'search_turn_mean' and shuffle_seed is not None)):
+        raise ValueError('Use a shuffle seed for shuffle_by_turn and omit it for search_turn_mean')
+    if not 0 <= failed_group_scale < 1 or (failed_group_scale and advantage_mode != 'bounded_local'):
+        raise ValueError('Failed-group credit requires bounded_local and a scale in [0, 1)')
+    outcome, _ = compute_search_r1_outcome_advantage(
+        token_level_rewards, response_mask, index, norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo)
+    rng = np.random.default_rng(shuffle_seed) if shuffle_seed is not None else None
+    assigned_field = 'normalized_reward'
+    if rng is not None:
+        assigned_field = 'shuffled_normalized_reward'
+    elif turn_credit_mode == 'search_turn_mean':
+        assigned_field = 'turn_mean_normalized_reward'
+    if failed_group_scale:
+        fallback_scores = torch.as_tensor(failed_group_scores, device=outcome.device, dtype=outcome.dtype)
+        if fallback_scores.shape != (len(index),) or not torch.all((fallback_scores >= 0) & (fallback_scores <= 1)):
+            raise ValueError('Failed-group scores must be finite values in [0, 1], one per trajectory')
+    details = copy.deepcopy(turn_data)
+    groups = {}
+    for row, uid in enumerate(index):
+        groups.setdefault(uid, []).append(row)
+    process = torch.zeros_like(outcome)
+    final_scores = token_level_rewards.sum(-1)
+    if advantage_mode != 'legacy_additive' and not torch.all((final_scores == 0) | (final_scores == 1)):
+        raise ValueError('Bounded local CIPO modes require binary EM outcomes')
+    for rows in groups.values():
+        valid = [(row, turn) for row in rows for turn, entry in enumerate(details[row]) if entry['valid']]
+        pools = {}
+        for row, turn in valid:
+            kind = details[row][turn].get('target_action_type', 'invalid')
+            key = 'all' if advantage_mode == 'legacy_additive' else kind
+            pools.setdefault(key, []).append((row, turn))
+        for kind, entries in pools.items():
+            scores = torch.tensor([details[row][turn]['reward'] for row, turn in entries],
+                                  device=outcome.device, dtype=outcome.dtype)
+            if not torch.isfinite(scores).all():
+                raise ValueError('Non-finite CIPO process rewards')
+            if advantage_mode == 'legacy_additive':
+                normalized = ((scores - scores.mean()) / (scores.std() + 1e-6)
+                              if len(scores) > 1 else torch.zeros_like(scores))
+            elif kind in ('answer', 'search') and len(scores) >= calibration_min_count:
+                normalized = ((scores - scores.mean()) /
+                              scores.std().clamp(min=calibration_std_floor)).clamp(-1, 1)
+            else:
+                normalized = torch.zeros_like(scores)
+            values = normalized.tolist()
+            assigned = None
+            if turn_credit_mode == 'shuffle_by_turn' or (turn_credit_mode == 'search_turn_mean' and kind == 'search'):
+                offsets_by_turn = defaultdict(list)
+                for offset, (_, turn) in enumerate(entries):
+                    offsets_by_turn[turn].append(offset)
+                assigned = np.asarray(values)
+                for offsets in offsets_by_turn.values():
+                    bucket = assigned[offsets]
+                    assigned[offsets] = bucket.mean() if rng is None else rng.permutation(bucket)
+            elif rng is not None:
+                assigned = rng.permutation(values)
+            for offset, ((row, turn), value) in enumerate(zip(entries, values, strict=True)):
+                entry = details[row][turn]
+                entry['normalized_reward'] = value
+                entry['calibration_pool_size'] = len(entries)
+                if assigned is not None:
+                    entry[assigned_field] = float(assigned[offset])
+        group_scores = final_scores[rows]
+        group_outcome = group_scores - group_scores.mean()
+        if norm_adv_by_std_in_grpo:
+            group_outcome = group_outcome / (group_scores.std() + 1e-6)
+        group_fallback = None
+        if failed_group_scale and group_scores.max() == 0:
+            quality = fallback_scores[rows]
+            # Subtract a shared anchor first so uniform groups give exactly zero in float32.
+            quality = quality - quality[0]
+            group_fallback = failed_group_scale * (quality - quality.mean())
+        for row_position, row in enumerate(rows):
+            present = set(turn_ids[row][response_mask[row].bool()].tolist())
+            empty = {turn for turn, entry in enumerate(details[row]) if entry.get('empty_action', False)}
+            if empty and (empty != {len(details[row]) - 1} or details[row][-1]['valid'] or present & empty):
+                raise ValueError('Empty CIPO actions must be a tokenless single terminal turn')
+            if present != set(range(len(details[row]))) - empty:
+                raise ValueError('CIPO turn identifiers do not cover the generated trajectory')
+            if details[row][-1]['valid']:
+                raise ValueError('Terminal CIPO turn must have outcome reward only')
+            accumulated = 0.0
+            for turn in reversed(range(len(details[row]))):
+                entry = details[row][turn]
+                local = entry.get(assigned_field, entry.get('normalized_reward', 0.0))
+                accumulated = accumulated + local if advantage_mode == 'legacy_additive' else local
+                mask = (turn_ids[row] == turn) & response_mask[row].bool()
+                entry['process_advantage'] = accumulated
+                # Empty failed trajectories remain in GRPO outcome statistics,
+                # even though they have no token to receive a policy gradient.
+                entry['outcome_advantage'] = float(group_outcome[row_position])
+                if advantage_mode == 'legacy_additive':
+                    contribution = process_weight * accumulated
+                elif advantage_mode == 'bounded_local':
+                    contribution = abs(entry['outcome_advantage']) * success_scale * local
+                else:
+                    contribution = (entry['outcome_advantage'] * success_scale *
+                                    float(final_scores[row] == 1) * local)
+                fallback = 0.0
+                if group_fallback is not None and turn == len(details[row]) - 1 and turn not in empty:
+                    fallback = float(group_fallback[row_position])
+                process[row, mask] = contribution + fallback
+                entry['process_contribution'] = contribution
+                if failed_group_scale:
+                    entry['fallback_contribution'] = fallback
+                entry['combined_advantage'] = entry['outcome_advantage'] + contribution + fallback
+                entry['advantage_mode'] = advantage_mode
+    advantages = outcome + process
+    return advantages, advantages, details
+
+
 def compute_grpo_outcome_advantage(
     token_level_rewards: torch.Tensor,
     response_mask: torch.Tensor,

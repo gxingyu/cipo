@@ -22,6 +22,7 @@ class Handler:
         self.config = config
         self.cache_dir = config.get('cache_dir', './cache/tool_cache')
         self.cache_ttl = config.get('cache_ttl_days', 7) * 24 * 60 * 60
+        self.max_queries = config.get('max_queries_per_call', 3)
         
         os.makedirs(self.cache_dir, exist_ok=True)
         
@@ -98,15 +99,10 @@ class Handler:
             if not isinstance(arguments, dict):
                 continue
             
-            query_list = arguments.get('query', [])
-            if not isinstance(query_list, list):
-                query_list = [query_list] if query_list else []
-            
-            for query in query_list[:3]:
-                if isinstance(query, str):
-                    with self.cache_lock:
-                        if query not in self.search_cache or not self._is_cache_valid(self.search_cache[query]):
-                            queries_to_fetch.add(query)
+            for query in self._search_queries(arguments):
+                with self.cache_lock:
+                    if query not in self.search_cache or not self._is_cache_valid(self.search_cache[query]):
+                        queries_to_fetch.add(query)
         
         if not queries_to_fetch:
             return
@@ -122,25 +118,32 @@ class Handler:
                     with self.cache_lock:
                         self.search_cache[query] = {'timestamp': time.time(), 'results': results}
                 except Exception as e:
+                    if self.config.get('strict_tool_errors', False):
+                        raise
                     print(f"[Handler] Search error for '{query}': {e}")
         
         self._save_cache()
     
-    def _handle_web_search(self, arguments: Dict) -> List[Dict]:
-        """Handle web_search tool call."""
+    def _search_queries(self, arguments: Dict) -> List[str]:
+        """Validate model input before prefetch and execution, preserving valid queries."""
         query_list = arguments.get('query', [])
-        
-        # Handle both single string and list of strings
         if isinstance(query_list, str):
             query_list = [query_list]
         elif not isinstance(query_list, list):
             return []
-        
+        # Apply the call budget before filtering: an invalid first item must not
+        # expose a later item beyond the configured query budget.
+        return [query for query in query_list[:self.max_queries]
+                if isinstance(query, str) and query.strip()]
+
+    def _handle_web_search(self, arguments: Dict) -> List[Dict] | str:
+        """Return input errors as observations; backend failures still propagate."""
+        query_list = self._search_queries(arguments)
+        if not query_list:
+            return "Invalid web_search arguments: query must contain a non-empty string."
+
         results = []
-        for query in query_list[:3]:
-            if not isinstance(query, str):
-                continue
-            
+        for query in query_list:
             # Get from cache or fetch
             with self.cache_lock:
                 entry = self.search_cache.get(query, {})

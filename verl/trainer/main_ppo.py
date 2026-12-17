@@ -73,6 +73,7 @@ def run_ppo(config) -> None:
         ray.init(
             runtime_env={"env_vars": {"TOKENIZERS_PARALLELISM": "true", "NCCL_DEBUG": "WARN", "VLLM_LOGGING_LEVEL": "WARN"}},
             num_cpus=config.ray_init.num_cpus,
+            object_store_memory=config.ray_init.get('object_store_memory', None),
         )
 
     runner = TaskRunner.remote()

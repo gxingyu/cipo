@@ -53,6 +53,14 @@ class Tracking:
                 dir=wandb_dir,
             )
             self.logger["wandb"] = wandb
+            run_dir = os.environ.get('CIPO_RUN_DIR')
+            if run_dir:
+                import json
+                (Path(run_dir) / 'wandb_run.json').write_text(json.dumps({
+                    'id': wandb.run.id, 'url': wandb.run.url,
+                    'entity': wandb.run.entity, 'project': wandb.run.project,
+                    'name': wandb.run.name,
+                }, indent=2) + '\n')
 
         if "mlflow" in default_backend:
             import os

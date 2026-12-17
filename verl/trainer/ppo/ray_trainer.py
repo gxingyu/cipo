@@ -190,7 +190,12 @@ def compute_response_mask(data: DataProto):
     return attention_mask[:, -response_length:]
 
 
-def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_repeat=1, multi_turn=False, norm_adv_by_std_in_grpo=True, info_gain_norm_mode="joint", curriculum_f1_weight=1.0, curriculum_ig_weight=1.0):
+def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_repeat=1, multi_turn=False,
+                      norm_adv_by_std_in_grpo=True, info_gain_norm_mode="joint", curriculum_f1_weight=1.0,
+                      curriculum_ig_weight=1.0, reward_mode="igpo", cipo_advantage_mode='legacy_additive',
+                      cipo_process_weight=1.0, cipo_success_scale=0.3, cipo_calibration_min_count=2,
+                      cipo_calibration_std_floor=0.05, cipo_shuffle_seed=None, cipo_failed_group_scale=0.0,
+                      cipo_turn_credit_mode='full'):
     # Back-compatible with trainers that do not compute response mask in fit
     if "response_mask" not in data.batch:
         data.batch["response_mask"] = compute_response_mask(data)
@@ -217,6 +222,35 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
                 loss_mask = data.batch["loss_mask"]
                 grpo_calculation_mask = loss_mask[:, -response_length:]
         # Call compute_grpo_outcome_advantage with parameters matching its definition
+        if reward_mode == 'search_r1':
+            advantages, returns = core_algos.compute_search_r1_outcome_advantage(
+                token_level_rewards=data.batch['token_level_rewards'],
+                response_mask=grpo_calculation_mask,
+                index=data.non_tensor_batch['uid'],
+                norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            )
+            data.batch['advantages'] = advantages
+            data.batch['returns'] = returns
+            return data
+        if reward_mode == 'cipo':
+            fallback_scores = None
+            if cipo_failed_group_scale:
+                fallback_scores = 0.8 * data.non_tensor_batch['f1'] + 0.2 * data.non_tensor_batch['format_valid']
+            advantages, returns, details = core_algos.compute_cipo_advantage(
+                token_level_rewards=data.batch['token_level_rewards'],
+                response_mask=grpo_calculation_mask, index=data.non_tensor_batch['uid'],
+                turn_ids=data.batch['cipo_turn_ids'], turn_data=data.non_tensor_batch['cipo_turns'],
+                gamma=gamma, norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                advantage_mode=cipo_advantage_mode, process_weight=cipo_process_weight,
+                success_scale=cipo_success_scale, calibration_min_count=cipo_calibration_min_count,
+                calibration_std_floor=cipo_calibration_std_floor,
+                shuffle_seed=cipo_shuffle_seed, failed_group_scores=fallback_scores,
+                failed_group_scale=cipo_failed_group_scale, turn_credit_mode=cipo_turn_credit_mode,
+            )
+            data.batch['advantages'] = advantages
+            data.batch['returns'] = returns
+            data.non_tensor_batch['cipo_turns'] = details
+            return data
         advantages, returns = core_algos.compute_grpo_outcome_advantage(
             token_level_rewards=data.batch["token_level_rewards"],
             response_mask=grpo_calculation_mask,
@@ -347,6 +381,17 @@ class RayPPOTrainer:
 
     def _validate_config(self):
         config = self.config
+        if config.algorithm.get('reward_mode') in ('search_r1', 'cipo'):
+            assert config.algorithm.adv_estimator == 'grpo'
+            assert config.reward_model.get('outcome_reward') == 'em'
+            assert not config.reward_model.enable
+            assert not config.reward_model.launch_reward_fn_async
+            assert not config.algorithm.get('use_curriculum', False)
+            assert config.agent_grpo.n >= 2
+            assert config.actor_rollout_ref.rollout.n == 1
+            if config.algorithm.reward_mode == 'cipo':
+                assert config.algorithm.gamma == 1.0
+                assert config.algorithm.info_gain_norm_mode == 'separate'
         # number of GPUs total
         n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
 
@@ -663,6 +708,10 @@ class RayPPOTrainer:
             codeact_env_disabled=self.config.codeact_env_disabled,
             info_gain_type=getattr(self.config.algorithm, 'info_gain_type', 'prob_diff'),
             reward_mode=getattr(self.config.algorithm, 'reward_mode', 'igpo'),
+            max_model_len=self.config.actor_rollout_ref.rollout.max_model_len,
+            max_obs_length=self.config.data.get('max_obs_length', 1024),
+            response_length=self.config.data.max_response_length,
+            native_search_actions=self.config.algorithm.get('native_search_actions', False),
         )
 
         generation_manager = LLMGenerationManager(
@@ -772,15 +821,9 @@ class RayPPOTrainer:
                         batch_ground_truths = [x.non_tensor_batch["reward_model"]["ground_truth"] for x in test_batch]
                         generation_manager.timing_raw = timing_raw
 
-                        # normalize length to be divisible by total GPU count
-                        n_gpus = self.config.trainer.n_gpus_per_node * self.config.trainer.nnodes
-                        if len(test_gen_batch) >= n_gpus:
-                            norm_len = len(test_gen_batch) // n_gpus * n_gpus
-                        else:
-                            # If batch size < n_gpus, keep all data (let downstream handle it)
-                            norm_len = len(test_gen_batch)
-                        test_gen_batch = test_gen_batch[:norm_len]
-                        batch_ground_truths = batch_ground_truths[:norm_len]
+                        # The generation manager pads active turns and removes padding.
+                        # Retain every original validation example, including the tail.
+                        ground_truths.extend(batch_ground_truths)
                         batch_ground_truths = [{'ground_truth': gt} for gt in batch_ground_truths]
 
 
@@ -811,11 +854,10 @@ class RayPPOTrainer:
                         reward_tensor = reward_dict["reward_tensor"]
                         reward_tensor_all.extend(reward_tensor.tolist())
                         info_gain_rewards_all.extend(info_gain_rewards)
-                    except:
+                    except Exception:
                         import traceback
                         print(f"----- {str(traceback.format_exc())}")
-                        print('------',test_batch)
-                        exit()
+                        raise
 
                 data_source_lst.append(test_batch.non_tensor_batch.get('data_source', ['unknown'] * reward_tensor.shape[0]))
             f1_scores = f1_scores_lst
@@ -845,6 +887,11 @@ class RayPPOTrainer:
         metric_dict = {}
         for data_source, rewards in data_source_reward.items():
             metric_dict[f'val/test_score/{data_source}'] = np.mean(rewards)
+        metric_dict['val/num_examples'] = len(data_sources)
+        metric_dict['val/macro_em'] = float(np.mean([
+            np.mean(values) for key, values in data_source_reward.items() if key.endswith('_em')]))
+        metric_dict['val/macro_f1'] = float(np.mean([
+            np.mean(values) for key, values in data_source_reward.items() if key.endswith('_f1')]))
 
         # dump generations
         val_data_dir = self.config.trainer.get("validation_data_dir", None)
@@ -946,6 +993,22 @@ class RayPPOTrainer:
                 worker_group=self.actor_rollout_wg,
             )
 
+    def _write_run_status(self, phase, completed_updates):
+        run_dir = os.environ.get('CIPO_RUN_DIR')
+        if not run_dir:
+            return
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        path = os.path.join(run_dir, 'status.json')
+        status = {'checked_at': datetime.now(ZoneInfo('Asia/Shanghai')).isoformat(),
+                  'phase': phase, 'current_step': self.global_steps,
+                  'completed_updates': completed_updates,
+                  'latest_checkpoint_step': getattr(self, '_latest_saved_step', None),
+                  'target_steps': self.total_training_steps}
+        with open(path + '.tmp', 'w') as handle:
+            json.dump(status, handle, indent=2)
+        os.replace(path + '.tmp', path)
+
     def _save_checkpoint(self):
         # path: given_path + `/global_step_{global_steps}` + `/actor`
         local_global_step_folder = os.path.join(self.config.trainer.default_local_dir, f"global_step_{self.global_steps}")
@@ -977,6 +1040,7 @@ class RayPPOTrainer:
         local_latest_checkpointed_iteration = os.path.join(self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt")
         with open(local_latest_checkpointed_iteration, "w") as f:
             f.write(str(self.global_steps))
+        self._latest_saved_step = self.global_steps
 
     def _load_checkpoint(self):
         if self.config.trainer.resume_mode == "disable":
@@ -1026,6 +1090,7 @@ class RayPPOTrainer:
         if os.path.exists(dataloader_local_path) and self.config.data.custom_train_cls.get('name','') != 'AsycRMDataset':
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
             self.train_dataloader.load_state_dict(dataloader_state_dict)
+            self._latest_saved_step = self.global_steps
         else:
             self.total_training_steps += self.global_steps
             print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
@@ -1104,6 +1169,7 @@ class RayPPOTrainer:
         # perform validation before training
         # currently, we only support validation using the reward_function.
         if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
+            self._write_run_status('initial_validation', self.global_steps)
             val_metrics = self._validate()
             pprint(f"Initial validation metrics: {val_metrics}")
             val_data_dir = self.config.trainer.get("validation_data_dir", None)
@@ -1120,6 +1186,7 @@ class RayPPOTrainer:
         # we start from step 1
         self.global_steps += 1
         last_val_metrics = None
+        best_saved_em = float('-inf')
         
         gen_config = GenerationConfig(
             max_turns=self.config.max_turns,
@@ -1137,6 +1204,10 @@ class RayPPOTrainer:
             codeact_env_disabled=self.config.codeact_env_disabled,
             info_gain_type=getattr(self.config.algorithm, 'info_gain_type', 'prob_diff'),
             reward_mode=getattr(self.config.algorithm, 'reward_mode', 'igpo'),
+            max_model_len=self.config.actor_rollout_ref.rollout.max_model_len,
+            max_obs_length=self.config.data.get('max_obs_length', 1024),
+            response_length=self.config.data.max_response_length,
+            native_search_actions=self.config.algorithm.get('native_search_actions', False),
         )
 
         generation_manager = LLMGenerationManager(
@@ -1151,6 +1222,7 @@ class RayPPOTrainer:
         offset = 0
         for epoch in range(self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
+                self._write_run_status('rollout_and_update', self.global_steps - 1)
                 metrics = {}
                 timing_raw = {}
                 batch: DataProto = DataProto.from_single_dict(batch_dict)
@@ -1209,7 +1281,21 @@ class RayPPOTrainer:
                                     ground_truths=batch.non_tensor_batch['reward_model']
                                 )
                             # Compute per-trajectory turn counts from info_gain_rewards
-                            metrics.update(compute_turns_metrics(info_gain_rewards))
+                            turns = gen_batch_output.meta_info.get('turns_stats')
+                            if turns is not None:
+                                metrics['turns/mean'] = float(np.mean(turns))
+                                metrics['turns/max'] = max(turns)
+                                metrics['search/mean_calls'] = float(np.mean(gen_batch_output.meta_info['search_counts']))
+                                group_size = self.config.agent_grpo.n
+                                metrics['sampling/mean_unique_trajectories'] = float(np.mean([
+                                    len(set(gen_str_list[i:i + group_size]))
+                                    for i in range(0, len(gen_str_list), group_size)]))
+                            else:
+                                metrics.update(compute_turns_metrics(info_gain_rewards))
+                            if 'cipo_scoring_seconds' in gen_batch_output.meta_info:
+                                metrics['cipo/scoring_seconds'] = gen_batch_output.meta_info['cipo_scoring_seconds']
+                            if 'cipo_empty_action_trajectories' in gen_batch_output.meta_info:
+                                metrics['cipo/empty_action_trajectories'] = gen_batch_output.meta_info['cipo_empty_action_trajectories']
                             for key in gen_batch_output.batch.keys():
                                 gen_batch_output.batch[key] = gen_batch_output.batch[key].long()
                                 
@@ -1221,6 +1307,12 @@ class RayPPOTrainer:
                     batch = batch.union(gen_batch_output)
 
                     batch.batch["response_mask"] = compute_response_mask(batch)
+                    if self.config.do_search:
+                        if 'loss_mask' not in batch.batch:
+                            from verl.utils.reward_score.search_outcome import assistant_response_mask
+                            batch.batch['loss_mask'] = assistant_response_mask(
+                                batch.batch['responses'], batch.batch['response_mask'], self.tokenizer)
+                        batch.batch['response_mask'] = batch.batch['loss_mask']
                     # balance the number of valid tokens on each dp rank.
                     # Note that this breaks the order of data inside the batch.
                     # Please take care when you implement group based adv computation such as GRPO and rloo
@@ -1359,6 +1451,7 @@ class RayPPOTrainer:
                             curriculum_f1_weight = 1.0
                             curriculum_ig_weight = 1.0
 
+                        shuffle_seed = self.config.algorithm.get('cipo_shuffle_seed')
                         batch = compute_advantage(
                             batch,
                             adv_estimator=self.config.algorithm.adv_estimator,
@@ -1366,11 +1459,64 @@ class RayPPOTrainer:
                             lam=self.config.algorithm.lam,
                             num_repeat=self.config.agent_grpo.n,
                             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
-                            multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
+                            multi_turn=self.config.do_search or self.config.actor_rollout_ref.rollout.multi_turn.enable,
                             info_gain_norm_mode=info_gain_norm_mode,
                             curriculum_f1_weight=curriculum_f1_weight,
                             curriculum_ig_weight=curriculum_ig_weight,
+                            reward_mode=self.config.algorithm.get('reward_mode', 'igpo'),
+                            cipo_advantage_mode=self.config.algorithm.get('cipo_advantage_mode', 'legacy_additive'),
+                            cipo_process_weight=self.config.algorithm.get('cipo_process_weight', 1.0),
+                            cipo_success_scale=self.config.algorithm.get('cipo_success_scale', 0.3),
+                            cipo_calibration_min_count=self.config.algorithm.get('cipo_calibration_min_count', 2),
+                            cipo_calibration_std_floor=self.config.algorithm.get('cipo_calibration_std_floor', 0.05),
+                            cipo_shuffle_seed=None if shuffle_seed is None else shuffle_seed + self.global_steps,
+                            cipo_failed_group_scale=self.config.algorithm.get('cipo_failed_group_scale', 0.0),
+                            cipo_turn_credit_mode=self.config.algorithm.get('cipo_turn_credit_mode', 'full'),
                         )
+                        if self.config.algorithm.get('reward_mode') == 'cipo':
+                            records = batch.non_tensor_batch['cipo_turns']
+                            if self.config.algorithm.get('cipo_failed_group_scale', 0.0):
+                                active = [uid for uid, trajectory in zip(batch.non_tensor_batch['uid'], records)
+                                          if trajectory[-1]['fallback_contribution'] != 0]
+                                metrics['cipo/fallback_active_trajectories'] = len(active)
+                                metrics['cipo/fallback_active_groups'] = len(set(active))
+                            valid = [entry for trajectory in records for entry in trajectory if entry['valid']]
+                            metrics['cipo/valid_transitions'] = len(valid)
+                            metrics['cipo/generated_trajectories'] = len(records)
+                            metrics['cipo/unmapped_target_tokens'] = sum(entry.get('unmapped_target_tokens', 0)
+                                                                       for entry in valid)
+                            for field in ['reward', 'normalized_reward', 'target_tokens', 'evidence_tokens']:
+                                values = [entry[field] for entry in valid]
+                                for statistic, operation in [('mean', np.mean), ('min', np.min), ('max', np.max)]:
+                                    metrics[f'cipo/{field}_{statistic}'] = float(operation(values)) if values else 0.0
+                            process = [entry['process_advantage'] for trajectory in records for entry in trajectory]
+                            metrics['cipo/process_advantage_abs_mean'] = float(np.mean(np.abs(process)))
+                            metrics['cipo/nonzero_process_turns'] = int(np.count_nonzero(process))
+                            contributions = [entry['process_contribution'] for trajectory in records for entry in trajectory]
+                            metrics['cipo/process_contribution_abs_mean'] = float(np.mean(np.abs(contributions)))
+                            metrics['cipo/outcome_sign_reversals'] = sum(
+                                entry['combined_advantage'] * entry['outcome_advantage'] < 0
+                                for trajectory in records for entry in trajectory)
+                            metrics['cipo/process_weight'] = self.config.algorithm.get('cipo_process_weight', 1.0)
+                            metrics['cipo/success_scale'] = self.config.algorithm.get('cipo_success_scale', 0.3)
+                            for kind in ['answer', 'search', 'invalid']:
+                                entries = [entry for entry in valid if entry.get('target_action_type') == kind]
+                                metrics[f'cipo/target_{kind}_count'] = len(entries)
+                                metrics[f'cipo/target_{kind}_normalized_mean'] = float(np.mean(
+                                    [entry['normalized_reward'] for entry in entries])) if entries else 0.0
+                            audit_dir = os.path.join(self.config.trainer.default_local_dir, '..', 'cipo_audit')
+                            os.makedirs(audit_dir, exist_ok=True)
+                            with open(os.path.join(audit_dir, f'{self.global_steps}.jsonl'), 'w') as handle:
+                                for row, trajectory in enumerate(records):
+                                    handle.write(json.dumps({'uid': str(batch.non_tensor_batch['uid'][row]),
+                                                             'turns': trajectory}) + '\n')
+                        if 'em' in batch.non_tensor_batch:
+                            outcome_groups = defaultdict(list)
+                            for uid, em in zip(batch.non_tensor_batch['uid'], batch.non_tensor_batch['em']):
+                                outcome_groups[uid].append(float(em))
+                            metrics['grpo/total_groups'] = len(outcome_groups)
+                            metrics['grpo/mixed_outcome_groups'] = sum(
+                                min(values) != max(values) for values in outcome_groups.values())
 
 
                     # update critic
@@ -1384,13 +1530,14 @@ class RayPPOTrainer:
                     if self.config.trainer.critic_warmup <= self.global_steps:
                         # update actor
                         with _timer("update_actor", timing_raw):
-                            batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
+                            batch.meta_info["multi_turn"] = self.config.do_search or self.config.actor_rollout_ref.rollout.multi_turn.enable
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
 
                     # validate
                     if self.val_reward_fn is not None and self.config.trainer.test_freq > 0 and (is_last_step or self.global_steps % self.config.trainer.test_freq == 0):
+                        self._write_run_status('validation', self.global_steps)
                         with _timer("testing", timing_raw):
                             val_metrics: dict = self._validate()
                             if is_last_step:
@@ -1398,8 +1545,17 @@ class RayPPOTrainer:
                         metrics.update(val_metrics)
 
                     if self.config.trainer.save_freq > 0 and (is_last_step or self.global_steps % self.config.trainer.save_freq == 0):
+                        self._write_run_status('saving_checkpoint', self.global_steps)
                         with _timer("save_checkpoint", timing_raw):
                             self._save_checkpoint()
+                        score = metrics.get('val/macro_em')
+                        if score is not None and score > best_saved_em:
+                            best_saved_em = score
+                            best = {'step': self.global_steps, 'val_macro_em': score,
+                                    'checkpoint': os.path.join(self.config.trainer.default_local_dir,
+                                                               f'global_step_{self.global_steps}')}
+                            with open(os.path.join(self.config.trainer.default_local_dir, 'best_checkpoint.json'), 'w') as handle:
+                                json.dump(best, handle, indent=2)
 
                 # training metrics
                 metrics.update(
@@ -1425,7 +1581,9 @@ class RayPPOTrainer:
                         _f.write(json.dumps(train_only_metrics) + '\n')
 
                 # ── Per-step: log to all backends (wandb offline / tensorboard / console) ──
-                logger.log(data=train_only_metrics, step=self.global_steps)
+                # Log train and validation together: committing the same W&B step
+                # twice would otherwise discard the second (validation) record.
+                logger.log(data=metrics, step=self.global_steps)
 
                 # ── At test_freq: also save the full metrics (incl. val) JSON ──────
                 if is_last_step or (self.config.trainer.test_freq > 0 and self.global_steps % self.config.trainer.test_freq == 0):
@@ -1433,14 +1591,12 @@ class RayPPOTrainer:
                     if val_data_dir:
                         json.dump(metrics, open(f'{val_data_dir}/metric_step_{self.global_steps}.json', 'w'))
                     # Log val metrics to backends as well (avoids double-logging train metrics)
-                    val_only_metrics = {k: v for k, v in metrics.items() if k.startswith("val/")}
-                    if val_only_metrics:
-                        logger.log(data=val_only_metrics, step=self.global_steps)
 
+                progress_bar.update(1)
                 if is_last_step:
+                    self._write_run_status('complete', self.global_steps)
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
                     return
 
-                progress_bar.update(1)
                 self.global_steps += 1
