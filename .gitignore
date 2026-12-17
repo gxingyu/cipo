@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.log
+.pytest_cache/
+.venv*/
+.env*
+.cache/
+cache/
+outputs/
+/models/
+/retrieval_assets/
+.runtime/
+*.pem
+*.key
+*.pt
+*.safetensors

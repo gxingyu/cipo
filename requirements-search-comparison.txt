@@ -1,0 +1,25 @@
+# Python 3.12. Install CUDA PyTorch first and the Transformers override last (README).
+vllm==0.17.0
+tensordict==0.12.2
+torchdata==0.11.0
+numpy==2.2.6
+ray[default]==2.54.0
+datasets==4.3.0
+accelerate==1.13.0
+peft==0.18.1
+hydra-core==1.3.2
+codetiming==1.4.0
+dill
+pandas==3.0.1
+pyarrow==23.0.1
+jinja2
+openai
+pyyaml
+pytest
+tensorboard
+setuptools<81
+qwen-vl-utils==0.0.14
+flash-linear-attention==0.4.2
+ninja
+wheel
+typer
